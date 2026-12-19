@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Technical Paper](https://img.shields.io/badge/Paper-PDF%20%26%20Monograph-purple.svg)](docs/TECHNICAL_PAPER.md)
 
-A 100% pure **Lean 4** (`v4.37.1`) physically-based ray tracing and Monte Carlo MIS path tracing engine compiled directly to native machine code (`-O3`) with **zero C/C++ FFI files** and **zero external dependencies**.
+A 100% pure **Lean 4** (`v4.37.1`) physically-based ray tracing and Monte Carlo MIS path tracing engine compiled ahead-of-time via `leanc` (`-O3`) to native machine code with **zero hand-written C/C++ or `@[extern]` FFI** and **zero external dependencies**.
 
 ![Showcase Render — Smooth 24K Gold (2,3) Trefoil Torus Knot, Airy Thin-Film Iridescent Sphere, Cauchy-Dispersive Crystals, and Hollow Beer-Lambert Ruby Glass](renders/showcase.png)
 
