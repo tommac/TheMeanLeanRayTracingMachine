@@ -7,6 +7,7 @@
 import TheMeanLeanRayTracingMachine.FastArray
 import TheMeanLeanRayTracingMachine.Math
 import TheMeanLeanRayTracingMachine.Material
+import TheMeanLeanRayTracingMachine.EnvMap
 
 namespace TheMeanLeanRayTracingMachine
 
@@ -71,13 +72,14 @@ structure Camera where
   deriving Repr, Inhabited
 
 structure CameraRay where
-  ox  : Float
-  oy  : Float
-  oz  : Float
-  dx  : Float
-  dy  : Float
-  dz  : Float
-  rng : UInt64
+  ox   : Float
+  oy   : Float
+  oz   : Float
+  dx   : Float
+  dy   : Float
+  dz   : Float
+  time : Float
+  rng  : UInt64
   deriving Inhabited
 
 def Camera.fromConfig (cfg : CameraConfig) (aspect : Float) : Camera :=
@@ -99,9 +101,11 @@ def Camera.fromConfig (cfg : CameraConfig) (aspect : Float) : Camera :=
     vvx := v.x, vvy := v.y, vvz := v.z
     lensRadius := cfg.aperture * 0.5 }
 
-@[always_inline] def Camera.generateRay (cam : @& Camera) (s t : Float) (rng : UInt64) : CameraRay :=
+@[always_inline] def Camera.generateRay (cam : @& Camera) (s t : Float) (rng : UInt64)
+    (motionBlur : Bool := false) : CameraRay :=
+  let (rTime, rng0) := if motionBlur then rngFloat rng else (0.0, rng)
   if cam.lensRadius > 1.0e-6 then
-    let (rdx, rdy, rng') := sampleUnitDisk rng
+    let (rdx, rdy, rng') := sampleUnitDisk rng0
     let lr := cam.lensRadius
     let offX := cam.ux * (lr * rdx) + cam.vvx * (lr * rdy)
     let offY := cam.uy * (lr * rdx) + cam.vvy * (lr * rdy)
@@ -113,20 +117,21 @@ def Camera.fromConfig (cfg : CameraConfig) (aspect : Float) : Camera :=
     let ty := cam.lly + cam.hy * s + cam.vy * t - oy
     let tz := cam.llz + cam.hz * s + cam.vz * t - oz
     let d := Vec3.normalize ⟨tx, ty, tz⟩
-    ⟨ox, oy, oz, d.x, d.y, d.z, rng'⟩
+    ⟨ox, oy, oz, d.x, d.y, d.z, rTime, rng'⟩
   else
     let tx := cam.llx + cam.hx * s + cam.vx * t - cam.ox
     let ty := cam.lly + cam.hy * s + cam.vy * t - cam.oy
     let tz := cam.llz + cam.hz * s + cam.vz * t - cam.oz
     let d := Vec3.normalize ⟨tx, ty, tz⟩
-    ⟨cam.ox, cam.oy, cam.oz, d.x, d.y, d.z, rng⟩
+    ⟨cam.ox, cam.oy, cam.oz, d.x, d.y, d.z, rTime, rng0⟩
 
 /-! ## High-Level Scene Builder -/
 
 structure SphereSpec where
-  center : Vec3
-  radius : Float
-  matId  : UInt32
+  center   : Vec3
+  radius   : Float
+  matId    : UInt32
+  velocity : Vec3 := Vec3.zero
   deriving Repr, Inhabited
 
 structure TriSpec where
@@ -139,13 +144,51 @@ structure TriSpec where
   matId : UInt32
   deriving Repr, Inhabited
 
+structure Transform3D where
+  scale     : Vec3  := Vec3.one
+  rotX      : Float := 0.0
+  rotY      : Float := 0.0
+  rotZ      : Float := 0.0
+  translate : Vec3  := Vec3.zero
+  deriving Repr, Inhabited
+
+namespace Transform3D
+
+def rotateEuler (v : Vec3) (rx ry rz : Float) : Vec3 :=
+  let cx := Float.cos rx; let sx := Float.sin rx
+  let v1 : Vec3 := ⟨v.x, cx * v.y - sx * v.z, sx * v.y + cx * v.z⟩
+  let cy := Float.cos ry; let sy := Float.sin ry
+  let v2 : Vec3 := ⟨cy * v1.x + sy * v1.z, v1.y, -sy * v1.x + cy * v1.z⟩
+  let cz := Float.cos rz; let sz := Float.sin rz
+  ⟨cz * v2.x - sz * v2.y, sz * v2.x + cz * v2.y, v2.z⟩
+
+def applyPoint (xf : Transform3D) (p : Vec3) : Vec3 :=
+  let scaled : Vec3 := ⟨p.x * xf.scale.x, p.y * xf.scale.y, p.z * xf.scale.z⟩
+  rotateEuler scaled xf.rotX xf.rotY xf.rotZ + xf.translate
+
+def applyNormal (xf : Transform3D) (n : Vec3) : Vec3 :=
+  let invSx := if Float.abs xf.scale.x > 1.0e-8 then 1.0 / xf.scale.x else 1.0
+  let invSy := if Float.abs xf.scale.y > 1.0e-8 then 1.0 / xf.scale.y else 1.0
+  let invSz := if Float.abs xf.scale.z > 1.0e-8 then 1.0 / xf.scale.z else 1.0
+  let invScaled : Vec3 := ⟨n.x * invSx, n.y * invSy, n.z * invSz⟩
+  Vec3.normalize (rotateEuler invScaled xf.rotX xf.rotY xf.rotZ)
+
+end Transform3D
+
+/-- Reusable triangle mesh asset for multi-transform instancing & `.obj` import/export. -/
+structure TriMesh where
+  tris   : Array TriSpec := #[]
+  bounds : AABB          := AABB.empty
+  deriving Repr, Inhabited
+
 structure SceneBuilder where
   materials : Array MaterialDesc := #[]
   spheres   : Array SphereSpec   := #[]
   triangles : Array TriSpec      := #[]
   sky       : SkyConfig          := {}
+  envMap    : EnvMapData         := EnvMapData.empty
   camera    : CameraConfig       := {}
-  deriving Repr, Inhabited
+  deriving Inhabited
 
 namespace SceneBuilder
 
@@ -154,7 +197,25 @@ def addMaterial (b : SceneBuilder) (m : MaterialDesc) : SceneBuilder × UInt32 :
   ({ b with materials := b.materials.push m }, id)
 
 def addSphere (b : SceneBuilder) (center : Vec3) (radius : Float) (matId : UInt32) : SceneBuilder :=
-  { b with spheres := b.spheres.push ⟨center, radius, matId⟩ }
+  { b with spheres := b.spheres.push ⟨center, radius, matId, Vec3.zero⟩ }
+
+def addMovingSphere (b : SceneBuilder) (center velocity : Vec3) (radius : Float) (matId : UInt32) : SceneBuilder :=
+  { b with spheres := b.spheres.push ⟨center, radius, matId, velocity⟩ }
+
+/-- Instantiate a reusable `TriMesh` prototype with rigid/affine `Transform3D` and optional material override. -/
+def addMeshInstance (b : SceneBuilder) (mesh : TriMesh) (xf : Transform3D)
+    (matOverride : Option UInt32 := none) : SceneBuilder := Id.run do
+  let mut tris := b.triangles
+  for t in mesh.tris do
+    let mId := matOverride.getD t.matId
+    let v0 := xf.applyPoint t.v0
+    let v1 := xf.applyPoint t.v1
+    let v2 := xf.applyPoint t.v2
+    let n0 := xf.applyNormal t.n0
+    let n1 := xf.applyNormal t.n1
+    let n2 := xf.applyNormal t.n2
+    tris := tris.push ⟨v0, v1, v2, n0, n1, n2, mId⟩
+  return { b with triangles := tris }
 
 def addSmoothTriangle (b : SceneBuilder) (v0 v1 v2 n0 n1 n2 : Vec3) (matId : UInt32) : SceneBuilder :=
   { b with triangles := b.triangles.push ⟨v0, v1, v2, Vec3.normalize n0, Vec3.normalize n1, Vec3.normalize n2, matId⟩ }
@@ -304,10 +365,12 @@ structure SceneData where
   -- Materials: `12 Floats` per material + packed `(texCode <<< 8) ||| matKind` UInt32
   matParams      : FloatArray
   matCodes       : Array UInt32
-  -- Spheres: `4 Floats` (`cx, cy, cz, r`) per sphere
+  -- Spheres: `4 Floats` (`cx, cy, cz, r`) per sphere + optional `3 Floats` (`vx, vy, vz`) motion velocity
   sphereGeom     : FloatArray
+  sphereVel      : FloatArray
   sphereMat      : Array UInt32
   numSpheres     : Nat
+  hasMotionBlur  : Bool
   -- Triangles: `9 Floats` (`v0, e1, e2`) in `triGeom`, `9 Floats` (`n0, n1, n2`) in `triNorm`
   triGeom        : FloatArray
   triNorm        : FloatArray
@@ -328,8 +391,9 @@ structure SceneData where
   numBvhNodes    : Nat
   bvhMaxDepth    : Nat
   bvhSahCost     : Float
-  -- Sky & Camera
+  -- Sky, Optional HDRI Environment Map & Camera
   sky            : SkyConfig
+  envMap         : EnvMapData
   cameraCfg      : CameraConfig
   deriving Inhabited
 
@@ -410,10 +474,45 @@ structure SceneData where
   else
     rayInf
 
+/-- Motion-blurred analytic ray-sphere intersection at shutter `rayTime ∈ [0, 1]`. -/
+@[always_inline] def intersectMovingSphereT (sphereGeom sphereVel : @& FloatArray) (sphereIdx : USize)
+    (ox oy oz dx dy dz rayTime tMin tMax : Float) : Float :=
+  let base := sphereIdx * 4
+  let vbase := sphereIdx * 3
+  let cx := fget sphereGeom (base + 0) + (fget sphereVel (vbase + 0)) * rayTime
+  let cy := fget sphereGeom (base + 1) + (fget sphereVel (vbase + 1)) * rayTime
+  let cz := fget sphereGeom (base + 2) + (fget sphereVel (vbase + 2)) * rayTime
+  let r  := fget sphereGeom (base + 3)
+  let ocx := ox - cx
+  let ocy := oy - cy
+  let ocz := oz - cz
+  let halfB := ocx * dx + ocy * dy + ocz * dz
+  let c := ocx * ocx + ocy * ocy + ocz * ocz - r * r
+  let disc := halfB * halfB - c
+  if disc < 0.0 then
+    rayInf
+  else
+    let sqrtd := Float.sqrt disc
+    let t1 := -halfB - sqrtd
+    if t1 > tMin && t1 < tMax then t1
+    else
+      let t2 := -halfB + sqrtd
+      if t2 > tMin && t2 < tMax then t2 else rayInf
+
 @[always_inline] def intersectPrimT (sphereGeom triGeom : @& FloatArray) (primCode : UInt32)
     (ox oy oz dx dy dz tMin tMax : Float) : Float :=
   if isTriPrim primCode then
     intersectTriT triGeom (primCode &&& primIndexMask).toUSize ox oy oz dx dy dz tMin tMax
+  else
+    intersectSphereT sphereGeom primCode.toUSize ox oy oz dx dy dz tMin tMax
+
+@[always_inline] def intersectPrimMotionT (sphereGeom sphereVel triGeom : @& FloatArray)
+    (hasMotion : Bool) (primCode : UInt32)
+    (ox oy oz dx dy dz rayTime tMin tMax : Float) : Float :=
+  if isTriPrim primCode then
+    intersectTriT triGeom (primCode &&& primIndexMask).toUSize ox oy oz dx dy dz tMin tMax
+  else if hasMotion then
+    intersectMovingSphereT sphereGeom sphereVel primCode.toUSize ox oy oz dx dy dz rayTime tMin tMax
   else
     intersectSphereT sphereGeom primCode.toUSize ox oy oz dx dy dz tMin tMax
 
@@ -439,7 +538,7 @@ structure HitInfo where
 
 /-- Reconstruct full shading attributes ONLY ONCE for the single winning primitive `primCode`. -/
 @[inline] def computeWinningHit (scene : @& SceneData) (primCode : UInt32)
-    (ro rd : Vec3) : HitInfo :=
+    (ro rd : Vec3) (rayTime : Float := 0.0) : HitInfo :=
   if isTriPrim primCode then
     let idx := (primCode &&& primIndexMask).toUSize
     let base := idx * 9
@@ -478,11 +577,16 @@ structure HitInfo where
   else
     let idx := primCode.toUSize
     let base := idx * 4
-    let cx := fget scene.sphereGeom (base + 0)
-    let cy := fget scene.sphereGeom (base + 1)
-    let cz := fget scene.sphereGeom (base + 2)
+    let vbase := idx * 3
+    let cx := fget scene.sphereGeom (base + 0) + (if scene.hasMotionBlur then fget scene.sphereVel (vbase + 0) * rayTime else 0.0)
+    let cy := fget scene.sphereGeom (base + 1) + (if scene.hasMotionBlur then fget scene.sphereVel (vbase + 1) * rayTime else 0.0)
+    let cz := fget scene.sphereGeom (base + 2) + (if scene.hasMotionBlur then fget scene.sphereVel (vbase + 2) * rayTime else 0.0)
     let r  := fget scene.sphereGeom (base + 3)
-    let t := intersectSphereT scene.sphereGeom idx ro.x ro.y ro.z rd.x rd.y rd.z rayEps rayInf
+    let t :=
+      if scene.hasMotionBlur then
+        intersectMovingSphereT scene.sphereGeom scene.sphereVel idx ro.x ro.y ro.z rd.x rd.y rd.z rayTime rayEps rayInf
+      else
+        intersectSphereT scene.sphereGeom idx ro.x ro.y ro.z rd.x rd.y rd.z rayEps rayInf
     let p := Vec3.madd ro rd t
     let invR := if Float.abs r > 1.0e-12 then 1.0 / r else 1.0
     let outward : Vec3 := ⟨(p.x - cx) * invR, (p.y - cy) * invR, (p.z - cz) * invR⟩

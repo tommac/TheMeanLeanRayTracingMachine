@@ -92,7 +92,10 @@ private def padAABB (box : AABB) : AABB :=
 private def sphereAABB (s : SphereSpec) : AABB :=
   let r := Float.abs s.radius
   let rv := ⟨r, r, r⟩
-  padAABB ⟨s.center - rv, s.center + rv⟩
+  let b0 : AABB := ⟨s.center - rv, s.center + rv⟩
+  let c1 := s.center + s.velocity
+  let b1 : AABB := ⟨c1 - rv, c1 + rv⟩
+  padAABB (AABB.union b0 b1)
 
 private def triAABB (t : TriSpec) : AABB :=
   let b := AABB.extendPt (AABB.extendPt ⟨t.v0, t.v0⟩ t.v1) t.v2
@@ -274,11 +277,13 @@ def compileScene (builder : SceneBuilder) : SceneData := Id.run do
       m.kind == .emissive || Vec3.maxComp m.emission > 0.05
     else false
 
-  -- Flatten spheres + collect emissive lights + build primitives
+  -- Flatten spheres + motion velocities + collect emissive lights + build primitives
   let numS := builder.spheres.size
   let numT := builder.triangles.size
   let totalPrims := numS + numT
+  let hasMotion := builder.spheres.any (fun s => Vec3.lenSq s.velocity > 1.0e-12)
   let mut sphereGeom := FloatArray.emptyWithCapacity (numS * 4)
+  let mut sphereVel := FloatArray.emptyWithCapacity (if hasMotion then numS * 3 else 0)
   let mut sphereMat : Array UInt32 := Array.mkEmpty numS
   let mut lightCodes : Array UInt32 := #[]
   let mut buildPrims : Array BuildPrim := Array.mkEmpty totalPrims
@@ -289,6 +294,10 @@ def compileScene (builder : SceneBuilder) : SceneData := Id.run do
     sphereGeom := sphereGeom.push s.center.y
     sphereGeom := sphereGeom.push s.center.z
     sphereGeom := sphereGeom.push s.radius
+    if hasMotion then
+      sphereVel := sphereVel.push s.velocity.x
+      sphereVel := sphereVel.push s.velocity.y
+      sphereVel := sphereVel.push s.velocity.z
     sphereMat := sphereMat.push s.matId
     let pCode := encodeSpherePrim (UInt32.ofNat i)
     if isEmissiveMat s.matId then
@@ -333,13 +342,14 @@ def compileScene (builder : SceneBuilder) : SceneData := Id.run do
   if buildPrims.isEmpty then
     return {
       matParams := matParams, matCodes := matCodes
-      sphereGeom := sphereGeom, sphereMat := sphereMat, numSpheres := 0
+      sphereGeom := sphereGeom, sphereVel := sphereVel, sphereMat := sphereMat
+      numSpheres := 0, hasMotionBlur := false
       triGeom := triGeom, triNorm := triNorm, triMat := triMat, numTriangles := 0
       lightPrimCodes := lightCodes
       bvhPrims := #[], bvhBounds := FloatArray.empty, bvhMeta := #[]
       rootMeta := encodeLeafMeta 0 0, rootBounds := AABB.empty
       numBvhNodes := 0, bvhMaxDepth := 0, bvhSahCost := 0.0
-      sky := builder.sky, cameraCfg := builder.camera
+      sky := builder.sky, envMap := builder.envMap, cameraCfg := builder.camera
     }
 
   -- Adapt maxLeafPrims only for ultra-massive (>150k prim) scenes so interior nodes < 65,535
@@ -355,7 +365,8 @@ def compileScene (builder : SceneBuilder) : SceneData := Id.run do
 
   return {
     matParams := matParams, matCodes := matCodes
-    sphereGeom := sphereGeom, sphereMat := sphereMat, numSpheres := numS
+    sphereGeom := sphereGeom, sphereVel := sphereVel, sphereMat := sphereMat
+    numSpheres := numS, hasMotionBlur := hasMotion
     triGeom := triGeom, triNorm := triNorm, triMat := triMat, numTriangles := numT
     lightPrimCodes := lightCodes
     bvhPrims := finalSt.orderedPrims
@@ -367,31 +378,40 @@ def compileScene (builder : SceneBuilder) : SceneData := Id.run do
     bvhMaxDepth := maxD
     bvhSahCost := sahCost
     sky := builder.sky
+    envMap := builder.envMap
     cameraCfg := builder.camera
   }
 
 /-! ## Zero-Allocation BVH Traversal Kernels (`bvhClosestHit` & `bvhAnyHit`) -/
 
-/-- Branchless slab intersection test returning entry `t` if `[tEnter, tExit]` overlaps `[rayEps, maxT]`,
-    or `rayInf` on miss. -/
-@[always_inline] def aabbHitT
+/-- Hardware FMA-fused branchless slab intersection test:
+    Uses precomputed `negOxInvDx = -(ox * invDx)` so `minX * invDx + negOxInvDx` compiles
+    to a single 1-cycle ARM64/x86 Fused Multiply-Add (`FMADD`) instruction! -/
+@[always_inline] def aabbHitFMA
     (minX minY minZ maxX maxY maxZ : Float)
-    (ox oy oz invDx invDy invDz maxT : Float) : Float :=
-  let tx0 := (minX - ox) * invDx
-  let tx1 := (maxX - ox) * invDx
+    (invDx invDy invDz negOxInvDx negOyInvDy negOzInvDz maxT : Float) : Float :=
+  let tx0 := minX * invDx + negOxInvDx
+  let tx1 := maxX * invDx + negOxInvDx
   let tminX := fmin tx0 tx1
   let tmaxX := fmax tx0 tx1
-  let ty0 := (minY - oy) * invDy
-  let ty1 := (maxY - oy) * invDy
+  let ty0 := minY * invDy + negOyInvDy
+  let ty1 := maxY * invDy + negOyInvDy
   let tminY := fmin ty0 ty1
   let tmaxY := fmax ty0 ty1
-  let tz0 := (minZ - oz) * invDz
-  let tz1 := (maxZ - oz) * invDz
+  let tz0 := minZ * invDz + negOzInvDz
+  let tz1 := maxZ * invDz + negOzInvDz
   let tminZ := fmin tz0 tz1
   let tmaxZ := fmax tz0 tz1
   let tEnter := fmax rayEps (fmax tminX (fmax tminY tminZ))
   let tExit  := fmin maxT (fmin tmaxX (fmin tmaxY tmaxZ))
   if tEnter <= tExit then tEnter else rayInf
+
+/-- Backwards-compatible wrapper around `aabbHitFMA`. -/
+@[always_inline] def aabbHitT
+    (minX minY minZ maxX maxY maxZ : Float)
+    (ox oy oz invDx invDy invDz maxT : Float) : Float :=
+  aabbHitFMA minX minY minZ maxX maxY maxZ
+    invDx invDy invDz (-(ox * invDx)) (-(oy * invDy)) (-(oz * invDz)) maxT
 
 /-- Unboxed tail-recursive closest-hit BVH traversal returning ONLY `hitPrim : UInt32`
     in a single CPU register (`0xFFFFFFFF` = miss).
@@ -399,22 +419,22 @@ def compileScene (builder : SceneBuilder) : SceneData := Id.run do
     once (fitting completely in L1 I-cache) with zero heap allocations for any leaf size! -/
 partial def bvhClosestLoop
     (bvhBounds : @& FloatArray) (bvhMeta bvhPrims : @& Array UInt32)
-    (sphereGeom triGeom : @& FloatArray)
-    (ox oy oz dx dy dz invDx invDy invDz : Float)
+    (sphereGeom sphereVel triGeom : @& FloatArray) (hasMotion : Bool)
+    (ox oy oz dx dy dz invDx invDy invDz rayTime : Float)
     (cur : UInt64) (s0 s1 s2 s3 s4 s5 : UInt64)
     (leafPtr : USize) (leafRem pendingLeaf : UInt32)
     (hitT : Float) (hitPrim : UInt32) : UInt32 :=
   if leafRem != 0 then
     let pCode := u32get bvhPrims leafPtr
-    let t := intersectPrimT sphereGeom triGeom pCode ox oy oz dx dy dz rayEps hitT
+    let t := intersectPrimMotionT sphereGeom sphereVel triGeom hasMotion pCode ox oy oz dx dy dz rayTime rayEps hitT
     let hitT' := if t < hitT then t else hitT
     let hitPrim' := if t < hitT then pCode else hitPrim
-    bvhClosestLoop bvhBounds bvhMeta bvhPrims sphereGeom triGeom
-      ox oy oz dx dy dz invDx invDy invDz cur s0 s1 s2 s3 s4 s5
+    bvhClosestLoop bvhBounds bvhMeta bvhPrims sphereGeom sphereVel triGeom hasMotion
+      ox oy oz dx dy dz invDx invDy invDz rayTime cur s0 s1 s2 s3 s4 s5
       (leafPtr + 1) (leafRem - 1) pendingLeaf hitT' hitPrim'
   else if pendingLeaf != 0 then
-    bvhClosestLoop bvhBounds bvhMeta bvhPrims sphereGeom triGeom
-      ox oy oz dx dy dz invDx invDy invDz cur s0 s1 s2 s3 s4 s5
+    bvhClosestLoop bvhBounds bvhMeta bvhPrims sphereGeom sphereVel triGeom hasMotion
+      ox oy oz dx dy dz invDx invDy invDz rayTime cur s0 s1 s2 s3 s4 s5
       (leafFirst pendingLeaf) (leafCount pendingLeaf) 0 hitT hitPrim
   else if cur == 0xFFFF then
     hitPrim
@@ -440,8 +460,11 @@ partial def bvhClosestLoop
       let leftMeta  := u32get bvhMeta (mBase + 0)
       let rightMeta := u32get bvhMeta (mBase + 1)
 
-      let tL := aabbHitT lMinX lMinY lMinZ lMaxX lMaxY lMaxZ ox oy oz invDx invDy invDz hitT
-      let tR := aabbHitT rMinX rMinY rMinZ rMaxX rMaxY rMaxZ ox oy oz invDx invDy invDz hitT
+      let negOx := -(ox * invDx)
+      let negOy := -(oy * invDy)
+      let negOz := -(oz * invDz)
+      let tL := aabbHitFMA lMinX lMinY lMinZ lMaxX lMaxY lMaxZ invDx invDy invDz negOx negOy negOz hitT
+      let tR := aabbHitFMA rMinX rMinY rMinZ rMaxX rMaxY rMaxZ invDx invDy invDz negOx negOy negOz hitT
 
       let swap := tR < tL
       let nearT    := if swap then tR else tL
@@ -451,8 +474,8 @@ partial def bvhClosestLoop
 
       if nearT >= hitT then
         let (next, st') := RegStack24.pop ⟨s0, s1, s2, s3, s4, s5⟩
-        bvhClosestLoop bvhBounds bvhMeta bvhPrims sphereGeom triGeom
-          ox oy oz dx dy dz invDx invDy invDz next st'.s0 st'.s1 st'.s2 st'.s3 st'.s4 st'.s5
+        bvhClosestLoop bvhBounds bvhMeta bvhPrims sphereGeom sphereVel triGeom hasMotion
+          ox oy oz dx dy dz invDx invDy invDz rayTime next st'.s0 st'.s1 st'.s2 st'.s3 st'.s4 st'.s5
           0 0 0 hitT hitPrim
       else if isLeafMeta nearMeta then
         let nPtr := leafFirst nearMeta
@@ -460,32 +483,32 @@ partial def bvhClosestLoop
         if farT < hitT then
           if isLeafMeta farMeta then
             let (next, st') := RegStack24.pop ⟨s0, s1, s2, s3, s4, s5⟩
-            bvhClosestLoop bvhBounds bvhMeta bvhPrims sphereGeom triGeom
-              ox oy oz dx dy dz invDx invDy invDz next st'.s0 st'.s1 st'.s2 st'.s3 st'.s4 st'.s5
+            bvhClosestLoop bvhBounds bvhMeta bvhPrims sphereGeom sphereVel triGeom hasMotion
+              ox oy oz dx dy dz invDx invDy invDz rayTime next st'.s0 st'.s1 st'.s2 st'.s3 st'.s4 st'.s5
               nPtr nRem farMeta hitT hitPrim
           else
-            bvhClosestLoop bvhBounds bvhMeta bvhPrims sphereGeom triGeom
-              ox oy oz dx dy dz invDx invDy invDz farMeta.toUInt64 s0 s1 s2 s3 s4 s5
+            bvhClosestLoop bvhBounds bvhMeta bvhPrims sphereGeom sphereVel triGeom hasMotion
+              ox oy oz dx dy dz invDx invDy invDz rayTime farMeta.toUInt64 s0 s1 s2 s3 s4 s5
               nPtr nRem 0 hitT hitPrim
         else
           let (next, st') := RegStack24.pop ⟨s0, s1, s2, s3, s4, s5⟩
-          bvhClosestLoop bvhBounds bvhMeta bvhPrims sphereGeom triGeom
-            ox oy oz dx dy dz invDx invDy invDz next st'.s0 st'.s1 st'.s2 st'.s3 st'.s4 st'.s5
+          bvhClosestLoop bvhBounds bvhMeta bvhPrims sphereGeom sphereVel triGeom hasMotion
+            ox oy oz dx dy dz invDx invDy invDz rayTime next st'.s0 st'.s1 st'.s2 st'.s3 st'.s4 st'.s5
             nPtr nRem 0 hitT hitPrim
       else
         if farT < hitT then
           if isLeafMeta farMeta then
-            bvhClosestLoop bvhBounds bvhMeta bvhPrims sphereGeom triGeom
-              ox oy oz dx dy dz invDx invDy invDz nearMeta.toUInt64 s0 s1 s2 s3 s4 s5
+            bvhClosestLoop bvhBounds bvhMeta bvhPrims sphereGeom sphereVel triGeom hasMotion
+              ox oy oz dx dy dz invDx invDy invDz rayTime nearMeta.toUInt64 s0 s1 s2 s3 s4 s5
               (leafFirst farMeta) (leafCount farMeta) 0 hitT hitPrim
           else
             let st' := RegStack24.push ⟨s0, s1, s2, s3, s4, s5⟩ farMeta.toUInt64
-            bvhClosestLoop bvhBounds bvhMeta bvhPrims sphereGeom triGeom
-              ox oy oz dx dy dz invDx invDy invDz nearMeta.toUInt64 st'.s0 st'.s1 st'.s2 st'.s3 st'.s4 st'.s5
+            bvhClosestLoop bvhBounds bvhMeta bvhPrims sphereGeom sphereVel triGeom hasMotion
+              ox oy oz dx dy dz invDx invDy invDz rayTime nearMeta.toUInt64 st'.s0 st'.s1 st'.s2 st'.s3 st'.s4 st'.s5
               0 0 0 hitT hitPrim
         else
-          bvhClosestLoop bvhBounds bvhMeta bvhPrims sphereGeom triGeom
-            ox oy oz dx dy dz invDx invDy invDz nearMeta.toUInt64 s0 s1 s2 s3 s4 s5
+          bvhClosestLoop bvhBounds bvhMeta bvhPrims sphereGeom sphereVel triGeom hasMotion
+            ox oy oz dx dy dz invDx invDy invDz rayTime nearMeta.toUInt64 s0 s1 s2 s3 s4 s5
             0 0 0 hitT hitPrim
     else
       hitPrim
@@ -494,22 +517,22 @@ partial def bvhClosestLoop
     Zero heap allocations and single-instance L1-I-cache-resident primitive test! -/
 partial def bvhAnyLoop
     (bvhBounds : @& FloatArray) (bvhMeta bvhPrims : @& Array UInt32)
-    (sphereGeom triGeom : @& FloatArray)
-    (ox oy oz dx dy dz invDx invDy invDz maxT : Float)
+    (sphereGeom sphereVel triGeom : @& FloatArray) (hasMotion : Bool)
+    (ox oy oz dx dy dz invDx invDy invDz maxT rayTime : Float)
     (cur : UInt64) (s0 s1 s2 s3 s4 s5 : UInt64)
     (leafPtr : USize) (leafRem pendingLeaf : UInt32) : Bool :=
   if leafRem != 0 then
     let pCode := u32get bvhPrims leafPtr
-    let t := intersectPrimT sphereGeom triGeom pCode ox oy oz dx dy dz rayEps maxT
+    let t := intersectPrimMotionT sphereGeom sphereVel triGeom hasMotion pCode ox oy oz dx dy dz rayTime rayEps maxT
     if t < maxT then
       true
     else
-      bvhAnyLoop bvhBounds bvhMeta bvhPrims sphereGeom triGeom
-        ox oy oz dx dy dz invDx invDy invDz maxT cur s0 s1 s2 s3 s4 s5
+      bvhAnyLoop bvhBounds bvhMeta bvhPrims sphereGeom sphereVel triGeom hasMotion
+        ox oy oz dx dy dz invDx invDy invDz maxT rayTime cur s0 s1 s2 s3 s4 s5
         (leafPtr + 1) (leafRem - 1) pendingLeaf
   else if pendingLeaf != 0 then
-    bvhAnyLoop bvhBounds bvhMeta bvhPrims sphereGeom triGeom
-      ox oy oz dx dy dz invDx invDy invDz maxT cur s0 s1 s2 s3 s4 s5
+    bvhAnyLoop bvhBounds bvhMeta bvhPrims sphereGeom sphereVel triGeom hasMotion
+      ox oy oz dx dy dz invDx invDy invDz maxT rayTime cur s0 s1 s2 s3 s4 s5
       (leafFirst pendingLeaf) (leafCount pendingLeaf) 0
   else if cur == 0xFFFF then
     false
@@ -535,8 +558,11 @@ partial def bvhAnyLoop
       let leftMeta  := u32get bvhMeta (mBase + 0)
       let rightMeta := u32get bvhMeta (mBase + 1)
 
-      let tL := aabbHitT lMinX lMinY lMinZ lMaxX lMaxY lMaxZ ox oy oz invDx invDy invDz maxT
-      let tR := aabbHitT rMinX rMinY rMinZ rMaxX rMaxY rMaxZ ox oy oz invDx invDy invDz maxT
+      let negOx := -(ox * invDx)
+      let negOy := -(oy * invDy)
+      let negOz := -(oz * invDz)
+      let tL := aabbHitFMA lMinX lMinY lMinZ lMaxX lMaxY lMaxZ invDx invDy invDz negOx negOy negOz maxT
+      let tR := aabbHitFMA rMinX rMinY rMinZ rMaxX rMaxY rMaxZ invDx invDy invDz negOx negOy negOz maxT
 
       let swap := tR < tL
       let nearT    := if swap then tR else tL
@@ -546,8 +572,8 @@ partial def bvhAnyLoop
 
       if nearT >= maxT then
         let (next, st') := RegStack24.pop ⟨s0, s1, s2, s3, s4, s5⟩
-        bvhAnyLoop bvhBounds bvhMeta bvhPrims sphereGeom triGeom
-          ox oy oz dx dy dz invDx invDy invDz maxT next st'.s0 st'.s1 st'.s2 st'.s3 st'.s4 st'.s5
+        bvhAnyLoop bvhBounds bvhMeta bvhPrims sphereGeom sphereVel triGeom hasMotion
+          ox oy oz dx dy dz invDx invDy invDz maxT rayTime next st'.s0 st'.s1 st'.s2 st'.s3 st'.s4 st'.s5
           0 0 0
       else if isLeafMeta nearMeta then
         let nPtr := leafFirst nearMeta
@@ -555,64 +581,192 @@ partial def bvhAnyLoop
         if farT < maxT then
           if isLeafMeta farMeta then
             let (next, st') := RegStack24.pop ⟨s0, s1, s2, s3, s4, s5⟩
-            bvhAnyLoop bvhBounds bvhMeta bvhPrims sphereGeom triGeom
-              ox oy oz dx dy dz invDx invDy invDz maxT next st'.s0 st'.s1 st'.s2 st'.s3 st'.s4 st'.s5
+            bvhAnyLoop bvhBounds bvhMeta bvhPrims sphereGeom sphereVel triGeom hasMotion
+              ox oy oz dx dy dz invDx invDy invDz maxT rayTime next st'.s0 st'.s1 st'.s2 st'.s3 st'.s4 st'.s5
               nPtr nRem farMeta
           else
-            bvhAnyLoop bvhBounds bvhMeta bvhPrims sphereGeom triGeom
-              ox oy oz dx dy dz invDx invDy invDz maxT farMeta.toUInt64 s0 s1 s2 s3 s4 s5
+            bvhAnyLoop bvhBounds bvhMeta bvhPrims sphereGeom sphereVel triGeom hasMotion
+              ox oy oz dx dy dz invDx invDy invDz maxT rayTime farMeta.toUInt64 s0 s1 s2 s3 s4 s5
               nPtr nRem 0
         else
           let (next, st') := RegStack24.pop ⟨s0, s1, s2, s3, s4, s5⟩
-          bvhAnyLoop bvhBounds bvhMeta bvhPrims sphereGeom triGeom
-            ox oy oz dx dy dz invDx invDy invDz maxT next st'.s0 st'.s1 st'.s2 st'.s3 st'.s4 st'.s5
+          bvhAnyLoop bvhBounds bvhMeta bvhPrims sphereGeom sphereVel triGeom hasMotion
+            ox oy oz dx dy dz invDx invDy invDz maxT rayTime next st'.s0 st'.s1 st'.s2 st'.s3 st'.s4 st'.s5
             nPtr nRem 0
       else
         if farT < maxT then
           if isLeafMeta farMeta then
-            bvhAnyLoop bvhBounds bvhMeta bvhPrims sphereGeom triGeom
-              ox oy oz dx dy dz invDx invDy invDz maxT nearMeta.toUInt64 s0 s1 s2 s3 s4 s5
+            bvhAnyLoop bvhBounds bvhMeta bvhPrims sphereGeom sphereVel triGeom hasMotion
+              ox oy oz dx dy dz invDx invDy invDz maxT rayTime nearMeta.toUInt64 s0 s1 s2 s3 s4 s5
               (leafFirst farMeta) (leafCount farMeta) 0
           else
             let st' := RegStack24.push ⟨s0, s1, s2, s3, s4, s5⟩ farMeta.toUInt64
-            bvhAnyLoop bvhBounds bvhMeta bvhPrims sphereGeom triGeom
-              ox oy oz dx dy dz invDx invDy invDz maxT nearMeta.toUInt64 st'.s0 st'.s1 st'.s2 st'.s3 st'.s4 st'.s5
+            bvhAnyLoop bvhBounds bvhMeta bvhPrims sphereGeom sphereVel triGeom hasMotion
+              ox oy oz dx dy dz invDx invDy invDz maxT rayTime nearMeta.toUInt64 st'.s0 st'.s1 st'.s2 st'.s3 st'.s4 st'.s5
               0 0 0
         else
-          bvhAnyLoop bvhBounds bvhMeta bvhPrims sphereGeom triGeom
-            ox oy oz dx dy dz invDx invDy invDz maxT nearMeta.toUInt64 s0 s1 s2 s3 s4 s5
+          bvhAnyLoop bvhBounds bvhMeta bvhPrims sphereGeom sphereVel triGeom hasMotion
+            ox oy oz dx dy dz invDx invDy invDz maxT rayTime nearMeta.toUInt64 s0 s1 s2 s3 s4 s5
             0 0 0
     else
       false
 
 /-- Top-level closest-hit query against `scene` returning `primCode` (`0xFFFFFFFF` = miss). -/
-@[inline] def bvhClosestHit (scene : @& SceneData) (ro rd : Vec3) (maxT : Float := rayInf) : UInt32 :=
+@[inline] def bvhClosestHit (scene : @& SceneData) (ro rd : Vec3)
+    (maxT : Float := rayInf) (rayTime : Float := 0.0) : UInt32 :=
   let invDx := safeInv rd.x
   let invDy := safeInv rd.y
   let invDz := safeInv rd.z
   let w := emptyStackWord
   if isLeafMeta scene.rootMeta then
-    bvhClosestLoop scene.bvhBounds scene.bvhMeta scene.bvhPrims scene.sphereGeom scene.triGeom
-      ro.x ro.y ro.z rd.x rd.y rd.z invDx invDy invDz
+    bvhClosestLoop scene.bvhBounds scene.bvhMeta scene.bvhPrims
+      scene.sphereGeom scene.sphereVel scene.triGeom scene.hasMotionBlur
+      ro.x ro.y ro.z rd.x rd.y rd.z invDx invDy invDz rayTime
       0xFFFF w w w w w w (leafFirst scene.rootMeta) (leafCount scene.rootMeta) 0 maxT missPrim
   else
-    bvhClosestLoop scene.bvhBounds scene.bvhMeta scene.bvhPrims scene.sphereGeom scene.triGeom
-      ro.x ro.y ro.z rd.x rd.y rd.z invDx invDy invDz
+    bvhClosestLoop scene.bvhBounds scene.bvhMeta scene.bvhPrims
+      scene.sphereGeom scene.sphereVel scene.triGeom scene.hasMotionBlur
+      ro.x ro.y ro.z rd.x rd.y rd.z invDx invDy invDz rayTime
       scene.rootMeta.toUInt64 w w w w w w 0 0 0 maxT missPrim
 
-/-- Top-level shadow-ray occlusion query against `scene` in `(rayEps, maxT)`. -/
-@[inline] def bvhAnyHit (scene : @& SceneData) (ro rd : Vec3) (maxT : Float) : Bool :=
+@[inline] def bvhAnyHit (scene : @& SceneData) (ro rd : Vec3)
+    (maxT : Float) (rayTime : Float := 0.0) : Bool :=
   let invDx := safeInv rd.x
   let invDy := safeInv rd.y
   let invDz := safeInv rd.z
   let w := emptyStackWord
   if isLeafMeta scene.rootMeta then
-    bvhAnyLoop scene.bvhBounds scene.bvhMeta scene.bvhPrims scene.sphereGeom scene.triGeom
-      ro.x ro.y ro.z rd.x rd.y rd.z invDx invDy invDz maxT
+    bvhAnyLoop scene.bvhBounds scene.bvhMeta scene.bvhPrims
+      scene.sphereGeom scene.sphereVel scene.triGeom scene.hasMotionBlur
+      ro.x ro.y ro.z rd.x rd.y rd.z invDx invDy invDz maxT rayTime
       0xFFFF w w w w w w (leafFirst scene.rootMeta) (leafCount scene.rootMeta) 0
   else
-    bvhAnyLoop scene.bvhBounds scene.bvhMeta scene.bvhPrims scene.sphereGeom scene.triGeom
-      ro.x ro.y ro.z rd.x rd.y rd.z invDx invDy invDz maxT
+    bvhAnyLoop scene.bvhBounds scene.bvhMeta scene.bvhPrims
+      scene.sphereGeom scene.sphereVel scene.triGeom scene.hasMotionBlur
+      ro.x ro.y ro.z rd.x rd.y rd.z invDx invDy invDz maxT rayTime
       scene.rootMeta.toUInt64 w w w w w w 0 0 0
+
+/-- Early-exit shadow-ray occlusion query returning the occluding `primCode` (`missPrim` = unoccluded!)
+    so callers can cache the last shadow occluder across coherent rays and skip BVH traversal entirely! -/
+partial def bvhAnyOccluderLoop
+    (bvhBounds : @& FloatArray) (bvhMeta bvhPrims : @& Array UInt32)
+    (sphereGeom sphereVel triGeom : @& FloatArray) (hasMotion : Bool)
+    (ox oy oz dx dy dz invDx invDy invDz maxT rayTime : Float)
+    (cur : UInt64) (s0 s1 s2 s3 s4 s5 : UInt64)
+    (leafPtr : USize) (leafRem pendingLeaf : UInt32) : UInt32 :=
+  if leafRem != 0 then
+    let pCode := u32get bvhPrims leafPtr
+    let t := intersectPrimMotionT sphereGeom sphereVel triGeom hasMotion pCode ox oy oz dx dy dz rayTime rayEps maxT
+    if t < maxT then
+      pCode
+    else
+      bvhAnyOccluderLoop bvhBounds bvhMeta bvhPrims sphereGeom sphereVel triGeom hasMotion
+        ox oy oz dx dy dz invDx invDy invDz maxT rayTime cur s0 s1 s2 s3 s4 s5
+        (leafPtr + 1) (leafRem - 1) pendingLeaf
+  else if pendingLeaf != 0 then
+    bvhAnyOccluderLoop bvhBounds bvhMeta bvhPrims sphereGeom sphereVel triGeom hasMotion
+      ox oy oz dx dy dz invDx invDy invDz maxT rayTime cur s0 s1 s2 s3 s4 s5
+      (leafFirst pendingLeaf) (leafCount pendingLeaf) 0
+  else if cur == 0xFFFF then
+    missPrim
+  else
+    let nodeIdx := cur.toUSize
+    let bBase := nodeIdx * 12
+    let mBase := nodeIdx * 2
+    let bSz := bvhBounds.usize
+    if hb : (12 : USize) ≤ bSz ∧ bBase ≤ bSz - (12 : USize) then
+      let lMinX := bvhBounds.uget (bBase + 0)  (usize_offset_in_bounds rfl hb.1 hb.2 (usize_lit_lt (by decide) (by decide)))
+      let lMinY := bvhBounds.uget (bBase + 1)  (usize_offset_in_bounds rfl hb.1 hb.2 (usize_lit_lt (by decide) (by decide)))
+      let lMinZ := bvhBounds.uget (bBase + 2)  (usize_offset_in_bounds rfl hb.1 hb.2 (usize_lit_lt (by decide) (by decide)))
+      let lMaxX := bvhBounds.uget (bBase + 3)  (usize_offset_in_bounds rfl hb.1 hb.2 (usize_lit_lt (by decide) (by decide)))
+      let lMaxY := bvhBounds.uget (bBase + 4)  (usize_offset_in_bounds rfl hb.1 hb.2 (usize_lit_lt (by decide) (by decide)))
+      let lMaxZ := bvhBounds.uget (bBase + 5)  (usize_offset_in_bounds rfl hb.1 hb.2 (usize_lit_lt (by decide) (by decide)))
+      let rMinX := bvhBounds.uget (bBase + 6)  (usize_offset_in_bounds rfl hb.1 hb.2 (usize_lit_lt (by decide) (by decide)))
+      let rMinY := bvhBounds.uget (bBase + 7)  (usize_offset_in_bounds rfl hb.1 hb.2 (usize_lit_lt (by decide) (by decide)))
+      let rMinZ := bvhBounds.uget (bBase + 8)  (usize_offset_in_bounds rfl hb.1 hb.2 (usize_lit_lt (by decide) (by decide)))
+      let rMaxX := bvhBounds.uget (bBase + 9)  (usize_offset_in_bounds rfl hb.1 hb.2 (usize_lit_lt (by decide) (by decide)))
+      let rMaxY := bvhBounds.uget (bBase + 10) (usize_offset_in_bounds rfl hb.1 hb.2 (usize_lit_lt (by decide) (by decide)))
+      let rMaxZ := bvhBounds.uget (bBase + 11) (usize_offset_in_bounds rfl hb.1 hb.2 (usize_lit_lt (by decide) (by decide)))
+
+      let leftMeta  := u32get bvhMeta (mBase + 0)
+      let rightMeta := u32get bvhMeta (mBase + 1)
+
+      let negOx := -(ox * invDx)
+      let negOy := -(oy * invDy)
+      let negOz := -(oz * invDz)
+      let tL := aabbHitFMA lMinX lMinY lMinZ lMaxX lMaxY lMaxZ invDx invDy invDz negOx negOy negOz maxT
+      let tR := aabbHitFMA rMinX rMinY rMinZ rMaxX rMaxY rMaxZ invDx invDy invDz negOx negOy negOz maxT
+
+      let swap := tR < tL
+      let nearT    := if swap then tR else tL
+      let farT     := if swap then tL else tR
+      let nearMeta := if swap then rightMeta else leftMeta
+      let farMeta  := if swap then leftMeta else rightMeta
+
+      if nearT >= maxT then
+        let (next, st') := RegStack24.pop ⟨s0, s1, s2, s3, s4, s5⟩
+        bvhAnyOccluderLoop bvhBounds bvhMeta bvhPrims sphereGeom sphereVel triGeom hasMotion
+          ox oy oz dx dy dz invDx invDy invDz maxT rayTime next st'.s0 st'.s1 st'.s2 st'.s3 st'.s4 st'.s5
+          0 0 0
+      else if isLeafMeta nearMeta then
+        let nPtr := leafFirst nearMeta
+        let nRem := leafCount nearMeta
+        if farT < maxT then
+          if isLeafMeta farMeta then
+            let (next, st') := RegStack24.pop ⟨s0, s1, s2, s3, s4, s5⟩
+            bvhAnyOccluderLoop bvhBounds bvhMeta bvhPrims sphereGeom sphereVel triGeom hasMotion
+              ox oy oz dx dy dz invDx invDy invDz maxT rayTime next st'.s0 st'.s1 st'.s2 st'.s3 st'.s4 st'.s5
+              nPtr nRem farMeta
+          else
+            bvhAnyOccluderLoop bvhBounds bvhMeta bvhPrims sphereGeom sphereVel triGeom hasMotion
+              ox oy oz dx dy dz invDx invDy invDz maxT rayTime farMeta.toUInt64 s0 s1 s2 s3 s4 s5
+              nPtr nRem 0
+        else
+          let (next, st') := RegStack24.pop ⟨s0, s1, s2, s3, s4, s5⟩
+          bvhAnyOccluderLoop bvhBounds bvhMeta bvhPrims sphereGeom sphereVel triGeom hasMotion
+            ox oy oz dx dy dz invDx invDy invDz maxT rayTime next st'.s0 st'.s1 st'.s2 st'.s3 st'.s4 st'.s5
+            nPtr nRem 0
+      else
+        if farT < maxT then
+          if isLeafMeta farMeta then
+            bvhAnyOccluderLoop bvhBounds bvhMeta bvhPrims sphereGeom sphereVel triGeom hasMotion
+              ox oy oz dx dy dz invDx invDy invDz maxT rayTime nearMeta.toUInt64 s0 s1 s2 s3 s4 s5
+              (leafFirst farMeta) (leafCount farMeta) 0
+          else
+            let st' := RegStack24.push ⟨s0, s1, s2, s3, s4, s5⟩ farMeta.toUInt64
+            bvhAnyOccluderLoop bvhBounds bvhMeta bvhPrims sphereGeom sphereVel triGeom hasMotion
+              ox oy oz dx dy dz invDx invDy invDz maxT rayTime nearMeta.toUInt64 st'.s0 st'.s1 st'.s2 st'.s3 st'.s4 st'.s5
+              0 0 0
+        else
+          bvhAnyOccluderLoop bvhBounds bvhMeta bvhPrims sphereGeom sphereVel triGeom hasMotion
+            ox oy oz dx dy dz invDx invDy invDz maxT rayTime nearMeta.toUInt64 s0 s1 s2 s3 s4 s5
+            0 0 0
+    else
+      missPrim
+
+/-- Shadow-ray query with Last-Hit Occluder Cache (`cachedPrim`):
+    Tests `cachedPrim` first in `O(1)` (~3 ns) before touching the BVH, returning the occluding
+    `primCode` (`missPrim` if unoccluded) in a single unboxed `UInt32` register! -/
+@[inline] def bvhAnyHitCached (scene : @& SceneData) (ro rd : Vec3)
+    (maxT : Float) (rayTime : Float := 0.0) (cachedPrim : UInt32 := missPrim) : UInt32 :=
+  if cachedPrim != missPrim &&
+     intersectPrimMotionT scene.sphereGeom scene.sphereVel scene.triGeom scene.hasMotionBlur
+       cachedPrim ro.x ro.y ro.z rd.x rd.y rd.z rayTime rayEps maxT < maxT then
+    cachedPrim
+  else
+    let invDx := safeInv rd.x
+    let invDy := safeInv rd.y
+    let invDz := safeInv rd.z
+    let w := emptyStackWord
+    if isLeafMeta scene.rootMeta then
+      bvhAnyOccluderLoop scene.bvhBounds scene.bvhMeta scene.bvhPrims
+        scene.sphereGeom scene.sphereVel scene.triGeom scene.hasMotionBlur
+        ro.x ro.y ro.z rd.x rd.y rd.z invDx invDy invDz maxT rayTime
+        0xFFFF w w w w w w (leafFirst scene.rootMeta) (leafCount scene.rootMeta) 0
+    else
+      bvhAnyOccluderLoop scene.bvhBounds scene.bvhMeta scene.bvhPrims
+        scene.sphereGeom scene.sphereVel scene.triGeom scene.hasMotionBlur
+        ro.x ro.y ro.z rd.x rd.y rd.z invDx invDy invDz maxT rayTime
+        scene.rootMeta.toUInt64 w w w w w w 0 0 0
 
 end TheMeanLeanRayTracingMachine

@@ -11,6 +11,7 @@
 -/
 import TheMeanLeanRayTracingMachine.Math
 import TheMeanLeanRayTracingMachine.Material
+import TheMeanLeanRayTracingMachine.EnvMap
 import TheMeanLeanRayTracingMachine.Geometry
 import TheMeanLeanRayTracingMachine.BVH
 
@@ -415,12 +416,82 @@ def buildRtiowScene (orbitRad : Float := 0.0) : SceneBuilder := Id.run do
   }
   return b
 
+/-- Scene 6 (`motion`): Kinetic Instanced Crystal Colonnade, Shutter Motion Blur & 2D-CDF Studio HDRI! -/
+def buildMotionScene (orbitRad : Float := 0.0) : SceneBuilder := Id.run do
+  let mut b : SceneBuilder := {}
+  let (b1, matFloor)   := b.addMaterial (MaterialDesc.marbleClearcoat ⟨0.12, 0.14, 0.20⟩ ⟨0.88, 0.90, 0.94⟩ 1.3 0.025)
+  b := b1
+  let (b2, matGold)    := b.addMaterial (MaterialDesc.metal ⟨1.0, 0.78, 0.34⟩ 0.04)
+  b := b2
+  let (b3, matIrid)    := b.addMaterial (MaterialDesc.thinFilmIridescent ⟨0.80, 0.78, 0.86⟩ 420.0 1.68 0.03 true)
+  b := b3
+  let (b4, matRuby)    := b.addMaterial (MaterialDesc.glass 1.56 ⟨0.10, 2.50, 2.75⟩ Vec3.one 0.0 0.03)
+  b := b4
+  let (b5, matSapphire):= b.addMaterial (MaterialDesc.glass 1.64 ⟨2.45, 1.50, 0.10⟩ Vec3.one 0.0 0.045)
+  b := b5
+  let (b6, matDiamond) := b.addMaterial (MaterialDesc.dispersiveCrystal 2.417 0.075)
+  b := b6
+  let (b7, matStreakW) := b.addMaterial (MaterialDesc.light ⟨14.0, 9.5, 4.5⟩)
+  b := b7
+  let (b8, matStreakC) := b.addMaterial (MaterialDesc.light ⟨4.5, 11.5, 18.0⟩)
+  b := b8
+
+  b := b.addQuad ⟨-26.0, 0.0, 26.0⟩ ⟨26.0, 0.0, 26.0⟩ ⟨26.0, 0.0, -26.0⟩ ⟨-26.0, 0.0, -26.0⟩ matFloor
+
+  -- Build a single prototype Smooth Knot + Crystal Finial `TriMesh` ONCE, then instance 10 times!
+  let mut proto : SceneBuilder := {}
+  proto := proto.addTorusKnot Vec3.zero 0.42 0.16 0.085 2 3 84 16 0.0 0.0 matGold
+  proto := proto.addIcosahedron ⟨0.0, 0.78, 0.0⟩ 0.24 0.0 matDiamond
+  let protoMesh : TriMesh := ⟨proto.triangles, AABB.empty⟩
+
+  let instMats := #[matGold, matIrid, matSapphire, matDiamond, matRuby]
+  for i in [0:10] do
+    let ang := twoPi * i.toFloat / 10.0
+    let r := 3.35
+    let px := r * Float.cos ang
+    let pz := r * Float.sin ang
+    let xf : Transform3D := {
+      scale     := ⟨0.88, 0.95 + 0.12 * Float.sin (i.toFloat * 1.3), 0.88⟩
+      rotX      := 0.18 * Float.cos ang
+      rotY      := -ang + halfPi
+      rotZ      := 0.12 * Float.sin ang
+      translate := ⟨px, 0.92, pz⟩
+    }
+    b := b.addMeshInstance protoMesh xf (some instMats[i % 5]!)
+
+  -- Center Iridescent Thin-Film Hero Sphere
+  b := b.addSphere ⟨0.0, 1.05, 0.0⟩ 1.02 matIrid
+
+  -- Physical Shutter Motion-Blurred Streaking Orbs (`t ∈ [0, 1]` swept-AABB BVH!)
+  b := b.addMovingSphere ⟨-1.85, 0.62, 1.65⟩ ⟨0.95, 0.22, -0.35⟩ 0.46 matRuby
+  b := b.addMovingSphere ⟨1.35, 0.58, 1.75⟩  ⟨-0.88, 0.28, 0.25⟩ 0.44 matGold
+  b := b.addMovingSphere ⟨-1.10, 1.95, 1.10⟩ ⟨1.25, -0.18, 0.40⟩ 0.22 matStreakW
+  b := b.addMovingSphere ⟨1.20, 1.65, -0.90⟩ ⟨-1.35, 0.24, 0.45⟩ 0.20 matStreakC
+
+  let lookAt : Vec3 := ⟨0.0, 1.05, 0.25⟩
+  let lookFrom := orbitLookFrom lookAt ⟨0.15, 2.05, 6.35⟩ orbitRad
+  let studioEnv := generateProceduralStudioHDR 256 128
+
+  b := { b with
+    envMap := studioEnv
+    camera := {
+      lookFrom  := lookFrom
+      lookAt    := lookAt
+      vup       := ⟨0.0, 1.0, 0.0⟩
+      vfovDeg   := 38.0
+      aperture  := 0.035
+      focusDist := Vec3.len (lookFrom - lookAt)
+    }
+  }
+  return b
+
 def buildNamedScene (name : String) (orbitRad : Float := 0.0) : SceneBuilder :=
   match name.toLower with
   | "cornell"  => buildCornellScene orbitRad
   | "galaxy"   => buildGalaxyScene orbitRad
   | "crystal"  => buildCrystalScene orbitRad
   | "rtiow"    => buildRtiowScene orbitRad
+  | "motion"   => buildMotionScene orbitRad
   | _          => buildShowcaseScene orbitRad
 
 end TheMeanLeanRayTracingMachine

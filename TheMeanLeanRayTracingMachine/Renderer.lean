@@ -63,11 +63,20 @@ private partial def cloneU32Loop (src : @& Array UInt32) (dst : Array UInt32) (i
 private def cloneU32ArrayLocal (src : @& Array UInt32) : Array UInt32 :=
   cloneU32Loop src (Array.mkEmpty src.size) 0 src.usize
 
+private def cloneEnvMapLocal (e : @& EnvMapData) : EnvMapData :=
+  if !e.isActive then e
+  else
+    { e with
+      pixels      := cloneFloatArrayLocal e.pixels
+      marginalCdf := cloneFloatArrayLocal e.marginalCdf
+      condCdf     := cloneFloatArrayLocal e.condCdf }
+
 private def cloneSceneThreadLocal (s : @& SceneData) : SceneData :=
   { s with
     matParams      := cloneFloatArrayLocal s.matParams
     matCodes       := cloneU32ArrayLocal s.matCodes
     sphereGeom     := cloneFloatArrayLocal s.sphereGeom
+    sphereVel      := cloneFloatArrayLocal s.sphereVel
     sphereMat      := cloneU32ArrayLocal s.sphereMat
     triGeom        := cloneFloatArrayLocal s.triGeom
     triNorm        := cloneFloatArrayLocal s.triNorm
@@ -75,7 +84,8 @@ private def cloneSceneThreadLocal (s : @& SceneData) : SceneData :=
     lightPrimCodes := cloneU32ArrayLocal s.lightPrimCodes
     bvhPrims       := cloneU32ArrayLocal s.bvhPrims
     bvhBounds      := cloneFloatArrayLocal s.bvhBounds
-    bvhMeta        := cloneU32ArrayLocal s.bvhMeta }
+    bvhMeta        := cloneU32ArrayLocal s.bvhMeta
+    envMap         := cloneEnvMapLocal s.envMap }
 
 /-- Zero-allocation tail-recursive FloatArray slice append (`dst` stays `m_rc == 1` in-place!). -/
 private partial def appendFloatRange (src : @& FloatArray) (dst : FloatArray)
@@ -86,26 +96,27 @@ private partial def appendFloatRange (src : @& FloatArray) (dst : FloatArray)
 /-- Zero-allocation tail-recursive fast-preview supersampling accumulator. -/
 private partial def accumFastSamples
     (scene : @& SceneData) (cam : @& Camera)
-    (fx fy invW invH : Float) (sIdx spp : UInt32)
+    (fx fy invW invH : Float) (sIdx spp : UInt32) (shadowHint : UInt32)
     (rAcc gAcc bAcc : Float) (rays : UInt64) : FastSample :=
   if sIdx >= spp then
     let invS := 1.0 / (if spp == 0 then 1.0 else spp.toFloat)
-    ⟨rAcc * invS, gAcc * invS, bAcc * invS, rays⟩
+    ⟨rAcc * invS, gAcc * invS, bAcc * invS, rays, shadowHint⟩
   else
     let (jx, jy) := if spp == 1 then (0.5, 0.5) else r2Subpixel sIdx 0.25 0.75
     let u := (fx + jx) * invW
     let v := 1.0 - (fy + jy) * invH
-    let cr := Camera.generateRay cam u v 0
-    let fs := traceFastPreviewRay scene cr.ox cr.oy cr.oz cr.dx cr.dy cr.dz
-    accumFastSamples scene cam fx fy invW invH (sIdx + 1) spp
+    let cr := Camera.generateRay cam u v 0 false
+    let fs := traceFastPreviewRay scene cr.ox cr.oy cr.oz cr.dx cr.dy cr.dz 0.5 shadowHint
+    accumFastSamples scene cam fx fy invW invH (sIdx + 1) spp fs.shadowHint
       (rAcc + fs.r) (gAcc + fs.g) (bAcc + fs.b) (rays + fs.rays)
 
-/-- Unboxed tail-recursive per-pixel Monte Carlo sample accumulator (zero per-sample boxing!). -/
+/-- Unboxed tail-recursive per-pixel Monte Carlo sample accumulator (threads `shadowHint` across samples!). -/
 private partial def accumPixelSamples
     (scene : @& SceneData) (cam : @& Camera)
     (px py : UInt64) (fx fy invW invH : Float)
     (cpX cpY : Float)
     (sIdx spp : UInt32) (maxBounces : UInt32) (fireflyClamp : Float) (frameSeed : UInt64)
+    (shadowHint : UInt32)
     (accR accG accB albR albG albB nrmX nrmY nrmZ : Float)
     (rays : UInt64) : TraceSample :=
   if sIdx >= spp then
@@ -113,38 +124,39 @@ private partial def accumPixelSamples
     let avgN := Vec3.normalize ⟨nrmX * invS, nrmY * invS, nrmZ * invS⟩
     ⟨accR * invS, accG * invS, accB * invS,
      albR * invS, albG * invS, albB * invS,
-     avgN.x, avgN.y, avgN.z, rays, 0⟩
+     avgN.x, avgN.y, avgN.z, rays, 0, shadowHint⟩
   else
     let (jx, jy) := if spp == 1 then (0.5, 0.5) else r2Subpixel sIdx cpX cpY
     let u := (fx + jx) * invW
     let v := 1.0 - (fy + jy) * invH
     let rng0 := seedPixel px py sIdx.toUInt64 frameSeed
-    let cr := Camera.generateRay cam u v rng0
-    let smp := traceCameraRay scene cr.ox cr.oy cr.oz cr.dx cr.dy cr.dz maxBounces fireflyClamp cr.rng
+    let cr := Camera.generateRay cam u v rng0 scene.hasMotionBlur
+    let smp := traceCameraRay scene cr.ox cr.oy cr.oz cr.dx cr.dy cr.dz cr.time maxBounces fireflyClamp cr.rng shadowHint
     accumPixelSamples scene cam px py fx fy invW invH cpX cpY
-      (sIdx + 1) spp maxBounces fireflyClamp frameSeed
+      (sIdx + 1) spp maxBounces fireflyClamp frameSeed smp.shadowHint
       (accR + smp.radR) (accG + smp.radG) (accB + smp.radB)
       (albR + smp.albR) (albG + smp.albG) (albB + smp.albB)
       (nrmX + smp.nrmX) (nrmY + smp.nrmY) (nrmZ + smp.nrmZ)
       (rays + smp.raysUsed)
 
-/-! ## Zero-MProd Tail-Recursive Pixel & Row Scanline Loops -/
+/-! ## Zero-MProd Tail-Recursive Pixel & Row Scanline Loops (Threading `shadowHint` Across Pixels!) -/
 
 private partial def renderFastRowLoop
     (scene : @& SceneData) (cam : @& Camera)
-    (x w : UInt32) (fy invW invH : Float) (spp : UInt32)
+    (x w : UInt32) (fy invW invH : Float) (spp shadowHint : UInt32)
     (colBuf : FloatArray) (albBuf nrmBuf : FloatArray) (rays : UInt64) : StripeResult :=
   if x >= w then
     ⟨colBuf, albBuf, nrmBuf, rays⟩
   else
-    let fs := accumFastSamples scene cam x.toFloat fy invW invH 0 spp 0.0 0.0 0.0 0
+    let fs := accumFastSamples scene cam x.toFloat fy invW invH 0 spp shadowHint 0.0 0.0 0.0 0
     let colBuf := ((colBuf.push fs.r).push fs.g).push fs.b
-    renderFastRowLoop scene cam (x + 1) w fy invW invH spp colBuf albBuf nrmBuf (rays + fs.rays)
+    renderFastRowLoop scene cam (x + 1) w fy invW invH spp fs.shadowHint colBuf albBuf nrmBuf (rays + fs.rays)
 
 private partial def renderPathRowLoop
     (scene : @& SceneData) (cam : @& Camera)
     (x w : UInt32) (py : UInt64) (fy invW invH : Float)
     (spp maxB : UInt32) (fireflyClamp : Float) (frameSeed : UInt64) (needGBuf : Bool)
+    (shadowHint : UInt32)
     (colBuf albBuf nrmBuf : FloatArray) (rays : UInt64) : StripeResult :=
   if x >= w then
     ⟨colBuf, albBuf, nrmBuf, rays⟩
@@ -155,13 +167,13 @@ private partial def renderPathRowLoop
     let (cpX, cpSeed2) := rngFloat cpSeed
     let (cpY, _)       := rngFloat cpSeed2
     let pix := accumPixelSamples scene cam px py fx fy invW invH cpX cpY
-      0 spp maxB fireflyClamp frameSeed
+      0 spp maxB fireflyClamp frameSeed shadowHint
       0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0
     let colBuf := ((colBuf.push pix.radR).push pix.radG).push pix.radB
     let albBuf := if needGBuf then ((albBuf.push pix.albR).push pix.albG).push pix.albB else albBuf
     let nrmBuf := if needGBuf then ((nrmBuf.push pix.nrmX).push pix.nrmY).push pix.nrmZ else nrmBuf
     renderPathRowLoop scene cam (x + 1) w py fy invW invH spp maxB fireflyClamp frameSeed needGBuf
-      colBuf albBuf nrmBuf (rays + pix.raysUsed)
+      pix.shadowHint colBuf albBuf nrmBuf (rays + pix.raysUsed)
 
 private partial def renderStripeRowsLoop
     (scene : @& SceneData) (cam : @& Camera)
@@ -175,10 +187,10 @@ private partial def renderStripeRowsLoop
     let fy := y.toFloat
     let rowRes :=
       if fastPreview then
-        renderFastRowLoop scene cam 0 w fy invW invH spp colBuf albBuf nrmBuf rays
+        renderFastRowLoop scene cam 0 w fy invW invH spp missPrim colBuf albBuf nrmBuf rays
       else
         renderPathRowLoop scene cam 0 w y.toUInt64 fy invW invH spp maxB fireflyClamp frameSeed needGBuf
-          colBuf albBuf nrmBuf rays
+          missPrim colBuf albBuf nrmBuf rays
     renderStripeRowsLoop scene cam (y + stride) h stride w invW invH
       spp maxB fireflyClamp frameSeed fastPreview needGBuf
       rowRes.color rowRes.albedo rowRes.normal rowRes.rays

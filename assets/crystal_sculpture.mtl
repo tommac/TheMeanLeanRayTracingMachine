@@ -1,0 +1,11 @@
+newmtl RoyalGold
+Kd 1.00 0.78 0.34
+Ks 0.98 0.82 0.40
+Ns 480.0
+illum 3
+
+newmtl SapphireCrystal
+Kd 0.25 0.55 0.98
+Ni 1.68
+d 0.20
+illum 7

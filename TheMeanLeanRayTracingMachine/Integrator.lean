@@ -12,6 +12,7 @@
 import TheMeanLeanRayTracingMachine.FastArray
 import TheMeanLeanRayTracingMachine.Math
 import TheMeanLeanRayTracingMachine.Material
+import TheMeanLeanRayTracingMachine.EnvMap
 import TheMeanLeanRayTracingMachine.Geometry
 import TheMeanLeanRayTracingMachine.BVH
 
@@ -75,27 +76,60 @@ structure HalfVecSample where
         Vec3.zero
     baseSky + halo + disk
 
-/-! ## Flat-Scalar Intermediate & Return Structures (Zero `lean_object*` Pointer Fields!) -/
+/-- Evaluate background sky OR loaded 2D-CDF Radiance `.hdr` environment map! -/
+@[always_inline] def evalEnvironment (scene : @& SceneData) (rd : Vec3) (isSpecularRay : Bool) : Vec3 :=
+  if scene.envMap.isActive then
+    evalEnvMap scene.envMap rd
+  else
+    evalSky scene.sky rd isSpecularRay
+
+/-- Sample either a geometric emissive primitive OR the 2D-CDF `.hdr` environment map for NEE + MIS! -/
+@[inline] def sampleSceneOrEnvLight (scene : @& SceneData) (p : Vec3) (rayTime : Float) (rng : UInt64) : LightSample :=
+  let hasPrims := !scene.lightPrimCodes.isEmpty
+  let hasEnv   := scene.envMap.isActive
+  if hasPrims && hasEnv then
+    let (uPick, rng1) := rngFloat rng
+    if uPick < 0.5 then
+      let ls := sampleDirectLight scene p rng1
+      let envPdf := evalEnvMapPdf scene.envMap ls.wi
+      ⟨ls.wix, ls.wiy, ls.wiz, ls.dist, 0.5 * (ls.pdfOmega + envPdf), ls.emR, ls.emG, ls.emB, ls.rngOut⟩
+    else
+      let (u1, rng2) := rngFloat rng1
+      let (u2, rng3) := rngFloat rng2
+      let (wi, envPdf, rad) := sampleEnvMapDir scene.envMap u1 u2
+      let _ := rayTime
+      ⟨wi.x, wi.y, wi.z, rayInf * 0.25, 0.5 * envPdf, rad.x, rad.y, rad.z, rng3⟩
+  else if hasPrims then
+    sampleDirectLight scene p rng
+  else if hasEnv then
+    let (u1, rng1) := rngFloat rng
+    let (u2, rng2) := rngFloat rng1
+    let (wi, envPdf, rad) := sampleEnvMapDir scene.envMap u1 u2
+    ⟨wi.x, wi.y, wi.z, rayInf * 0.25, envPdf, rad.x, rad.y, rad.z, rng2⟩
+  else
+    ⟨0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, rng⟩
 
 structure TraceSample where
-  radR     : Float
-  radG     : Float
-  radB     : Float
-  albR     : Float
-  albG     : Float
-  albB     : Float
-  nrmX     : Float
-  nrmY     : Float
-  nrmZ     : Float
-  raysUsed : UInt64
-  rngOut   : UInt64
+  radR       : Float
+  radG       : Float
+  radB       : Float
+  albR       : Float
+  albG       : Float
+  albB       : Float
+  nrmX       : Float
+  nrmY       : Float
+  nrmZ       : Float
+  raysUsed   : UInt64
+  rngOut     : UInt64
+  shadowHint : UInt32
   deriving Inhabited
 
 structure FastSample where
-  r    : Float
-  g    : Float
-  b    : Float
-  rays : UInt64
+  r          : Float
+  g          : Float
+  b          : Float
+  rays       : UInt64
+  shadowHint : UInt32
   deriving Inhabited
 
 private structure BsdfEval where
@@ -105,11 +139,12 @@ private structure BsdfEval where
   pdf : Float
 
 private structure NeeResult where
-  accR : Float
-  accG : Float
-  accB : Float
-  rays : UInt64
-  rng  : UInt64
+  accR       : Float
+  accG       : Float
+  accB       : Float
+  rays       : UInt64
+  rng        : UInt64
+  shadowHint : UInt32
 
 private structure BounceStep where
   valid    : Bool
@@ -134,7 +169,7 @@ private structure BounceStep where
 /-- Unboxed tail-recursive path-tracing bounce kernel (`heroBand`: 0=RGB, 1=650nm R, 2=532nm G, 3=450nm B). -/
 partial def pathBounceLoop
     (scene : @& SceneData)
-    (rox roy roz rdx rdy rdz : Float)
+    (rox roy roz rdx rdy rdz rayTime : Float)
     (tpR tpG tpB : Float)
     (accR accG accB : Float)
     (albR albG albB nrmX nrmY nrmZ : Float)
@@ -142,29 +177,35 @@ partial def pathBounceLoop
     (insideMed prevSpec : Bool)
     (prevBsdfPdf : Float)
     (heroBand bounce maxBounces : UInt32)
+    (shadowHint : UInt32)
     (rays : UInt64)
     (rng : UInt64) : TraceSample :=
   if bounce >= maxBounces then
-    ⟨accR, accG, accB, albR, albG, albB, nrmX, nrmY, nrmZ, rays, rng⟩
+    ⟨accR, accG, accB, albR, albG, albB, nrmX, nrmY, nrmZ, rays, rng, shadowHint⟩
   else
     let ro : Vec3 := ⟨rox, roy, roz⟩
     let rd : Vec3 := ⟨rdx, rdy, rdz⟩
-    let hitPrim := bvhClosestHit scene ro rd rayInf
+    let hitPrim := bvhClosestHit scene ro rd rayInf rayTime
     let rays1 := rays + 1
     if hitPrim == missPrim then
-      let skyCol := evalSky scene.sky rd prevSpec
-      let rOut := accR + tpR * skyCol.x
-      let gOut := accG + tpG * skyCol.y
-      let bOut := accB + tpB * skyCol.z
+      let skyCol := evalEnvironment scene rd prevSpec
+      let wEnvMis :=
+        if !prevSpec && scene.envMap.isActive then
+          let pEnv := evalEnvMapPdf scene.envMap rd * (if scene.lightPrimCodes.isEmpty then 1.0 else 0.5)
+          misPowerWeight prevBsdfPdf pEnv
+        else 1.0
+      let rOut := accR + tpR * skyCol.x * wEnvMis
+      let gOut := accG + tpG * skyCol.y * wEnvMis
+      let bOut := accB + tpB * skyCol.z * wEnvMis
       let faR := if bounce == 0 then skyCol.x else albR
       let faG := if bounce == 0 then skyCol.y else albG
       let faB := if bounce == 0 then skyCol.z else albB
       let fnX := if bounce == 0 then -rdx else nrmX
       let fnY := if bounce == 0 then -rdy else nrmY
       let fnZ := if bounce == 0 then -rdz else nrmZ
-      ⟨rOut, gOut, bOut, faR, faG, faB, fnX, fnY, fnZ, rays1, rng⟩
+      ⟨rOut, gOut, bOut, faR, faG, faB, fnX, fnY, fnZ, rays1, rng, shadowHint⟩
     else
-      let hit := computeWinningHit scene hitPrim ro rd
+      let hit := computeWinningHit scene hitPrim ro rd rayTime
       let hitP := hit.p
       let geomN := hit.geomN
       let shadeN := hit.shadeN
@@ -207,12 +248,13 @@ partial def pathBounceLoop
         let wMis :=
           if prevSpec || scene.lightPrimCodes.isEmpty then 1.0
           else
-            let pdfLight := evalLightPdf scene hitPrim ro rd hitP geomN hit.t
+            let pdfLight := evalLightPdf scene hitPrim ro rd hitP geomN hit.t *
+              (if scene.envMap.isActive then 0.5 else 1.0)
             misPowerWeight prevBsdfPdf pdfLight
         ⟨accR + tpR * emit.x * wMis,
          accG + tpG * emit.y * wMis,
          accB + tpB * emit.z * wMis,
-         faR, faG, faB, fnX, fnY, fnZ, rays1, rng⟩
+         faR, faG, faB, fnX, fnY, fnZ, rays1, rng, shadowHint⟩
       else
         let acc0R := accR + tpR * emit.x
         let acc0G := accG + tpG * emit.y
@@ -220,20 +262,21 @@ partial def pathBounceLoop
         let wo := -rd
         let noV := fmax 1.0e-5 (Vec3.dot shadeN wo)
 
-        -- Direct Light Sampling (NEE) + Veach MIS
-        let canNEE := !scene.lightPrimCodes.isEmpty &&
+        -- Direct Light Sampling (NEE: scene area lights + 2D-CDF HDRI probe) + Veach MIS
+        let hasAnyDirectLight := !scene.lightPrimCodes.isEmpty || scene.envMap.isActive
+        let canNEE := hasAnyDirectLight &&
           (kind == 0 || kind == 3 || ((kind == 1 || kind == 5) && roughness >= 0.06))
         let nee : NeeResult :=
           if canNEE then
             let shadowOrig := hitP + geomN * (rayEps * 2.0)
-            let ls := sampleDirectLight scene shadowOrig rng
+            let ls := sampleSceneOrEnvLight scene shadowOrig rayTime rng
             let lwi := ls.wi
             let noL := Vec3.dot shadeN lwi
             let ngL := Vec3.dot geomN lwi
             if ls.pdfOmega > 1.0e-9 && noL > 1.0e-5 && ngL > 1.0e-5 then
-              let occluded := bvhAnyHit scene shadowOrig lwi (fmax (rayEps * 2.0) (ls.dist - rayEps * 3.0))
-              if occluded then
-                ⟨acc0R, acc0G, acc0B, rays1 + 1, ls.rngOut⟩
+              let occPrim := bvhAnyHitCached scene shadowOrig lwi (fmax (rayEps * 2.0) (ls.dist - rayEps * 3.0)) rayTime shadowHint
+              if occPrim != missPrim then
+                ⟨acc0R, acc0G, acc0B, rays1 + 1, ls.rngOut, occPrim⟩
               else
                 let be : BsdfEval :=
                   if kind == 0 then
@@ -270,11 +313,11 @@ partial def pathBounceLoop
                 ⟨acc0R + tpR * be.fr * ls.emR * kDirect,
                  acc0G + tpG * be.fg * ls.emG * kDirect,
                  acc0B + tpB * be.fb * ls.emB * kDirect,
-                 rays1 + 1, ls.rngOut⟩
+                 rays1 + 1, ls.rngOut, shadowHint⟩
             else
-              ⟨acc0R, acc0G, acc0B, rays1, ls.rngOut⟩
+              ⟨acc0R, acc0G, acc0B, rays1, ls.rngOut, shadowHint⟩
           else
-            ⟨acc0R, acc0G, acc0B, rays1, rng⟩
+            ⟨acc0R, acc0G, acc0B, rays1, rng, shadowHint⟩
 
         -- Sample BSDF Bounce Continuation (flat scalar `BounceStep` -> 0 `Prod`/`Vec3` boxes!)
         let step : BounceStep :=
@@ -426,45 +469,46 @@ partial def pathBounceLoop
                medR, medG, medB, insideMed, false, fmax 1.0e-8 pdfTotal, heroBand, rng2⟩
 
         if !step.valid then
-          ⟨nee.accR, nee.accG, nee.accB, faR, faG, faB, fnX, fnY, fnZ, nee.rays, step.rng⟩
+          ⟨nee.accR, nee.accG, nee.accB, faR, faG, faB, fnX, fnY, fnZ, nee.rays, step.rng, nee.shadowHint⟩
         else if bounce >= 3 then
           let maxTp := fmax step.tpR (fmax step.tpG step.tpB)
           let pSurvive := fclamp maxTp 0.05 0.95
           let (uRR, rngRR) := rngFloat step.rng
           if uRR > pSurvive then
-            ⟨nee.accR, nee.accG, nee.accB, faR, faG, faB, fnX, fnY, fnZ, nee.rays, rngRR⟩
+            ⟨nee.accR, nee.accG, nee.accB, faR, faG, faB, fnX, fnY, fnZ, nee.rays, rngRR, nee.shadowHint⟩
           else
             let invP := 1.0 / pSurvive
             pathBounceLoop scene
-              step.ox step.oy step.oz step.dx step.dy step.dz
+              step.ox step.oy step.oz step.dx step.dy step.dz rayTime
               (step.tpR * invP) (step.tpG * invP) (step.tpB * invP)
               nee.accR nee.accG nee.accB
               faR faG faB fnX fnY fnZ
               step.medR step.medG step.medB
               step.inside step.spec step.pdf
-              step.heroBand (bounce + 1) maxBounces nee.rays rngRR
+              step.heroBand (bounce + 1) maxBounces nee.shadowHint nee.rays rngRR
         else
           pathBounceLoop scene
-            step.ox step.oy step.oz step.dx step.dy step.dz
+            step.ox step.oy step.oz step.dx step.dy step.dz rayTime
             step.tpR step.tpG step.tpB
             nee.accR nee.accG nee.accB
             faR faG faB fnX fnY fnZ
             step.medR step.medG step.medB
             step.inside step.spec step.pdf
-            step.heroBand (bounce + 1) maxBounces nee.rays step.rng
+            step.heroBand (bounce + 1) maxBounces nee.shadowHint nee.rays step.rng
 
 /-- Trace a single camera sample with gentle firefly clamping (`fireflyClamp`). -/
 @[always_inline] def traceCameraRay (scene : @& SceneData)
-    (rox roy roz rdx rdy rdz : Float)
-    (maxBounces : UInt32) (fireflyClamp : Float) (rng : UInt64) : TraceSample :=
+    (rox roy roz rdx rdy rdz rayTime : Float)
+    (maxBounces : UInt32) (fireflyClamp : Float) (rng : UInt64)
+    (shadowHint : UInt32 := missPrim) : TraceSample :=
   let res := pathBounceLoop scene
-    rox roy roz rdx rdy rdz
+    rox roy roz rdx rdy rdz rayTime
     1.0 1.0 1.0
     0.0 0.0 0.0
     0.0 0.0 0.0 0.0 1.0 0.0
     0.0 0.0 0.0
     false true 1.0
-    0 0 maxBounces 0 rng
+    0 0 maxBounces shadowHint 0 rng
   let lum := 0.2126 * res.radR + 0.7152 * res.radG + 0.0722 * res.radB
   if lum > fireflyClamp && lum > 1.0e-6 then
     let s := fireflyClamp / lum
@@ -475,15 +519,16 @@ partial def pathBounceLoop
 /-- Ultra-fast primary-ray shading kernel (returns flat scalar `FastSample`)
     used for real-time interactive live terminal rendering & raw BVH throughput! -/
 @[inline] def traceFastPreviewRay (scene : @& SceneData)
-    (rox roy roz rdx rdy rdz : Float) : FastSample :=
+    (rox roy roz rdx rdy rdz : Float) (rayTime : Float := 0.5)
+    (shadowHint : UInt32 := missPrim) : FastSample :=
   let ro : Vec3 := ⟨rox, roy, roz⟩
   let rd : Vec3 := ⟨rdx, rdy, rdz⟩
-  let hitPrim := bvhClosestHit scene ro rd rayInf
+  let hitPrim := bvhClosestHit scene ro rd rayInf rayTime
   if hitPrim == missPrim then
-    let sc := evalSky scene.sky rd true
-    ⟨sc.x, sc.y, sc.z, 1⟩
+    let sc := evalEnvironment scene rd true
+    ⟨sc.x, sc.y, sc.z, 1, shadowHint⟩
   else
-    let hit := computeWinningHit scene hitPrim ro rd
+    let hit := computeWinningHit scene hitPrim ro rd rayTime
     let mCode := u32get scene.matCodes hit.matId.toUSize
     let kind := mCode &&& 0xFF
     let texCode := (mCode >>> 8) &&& 0xFF
@@ -494,7 +539,7 @@ partial def pathBounceLoop
     let texScale := fget scene.matParams (mBase + 8)
     let emit : Vec3 := ⟨fget scene.matParams (mBase + 9), fget scene.matParams (mBase + 10), fget scene.matParams (mBase + 11)⟩
     if kind == 4 then
-      ⟨emit.x, emit.y, emit.z, 1⟩
+      ⟨emit.x, emit.y, emit.z, 1, shadowHint⟩
     else
       let shadeN := hit.shadeN
       let hitP := hit.p
@@ -507,11 +552,13 @@ partial def pathBounceLoop
       let lightDir := if scene.sky.enabled && !scene.sky.classicRtiow then scene.sky.sunDir else Vec3.normalize ⟨0.38, 0.82, 0.42⟩
       let ndotl := fmax 0.0 (Vec3.dot shadeN lightDir)
       let shadowOrig := hitP + hit.geomN * (rayEps * 3.0)
-      let inShadow := if ndotl > 0.0 then bvhAnyHit scene shadowOrig lightDir 50.0 else true
+      let occPrim := if ndotl > 0.0 then bvhAnyHitCached scene shadowOrig lightDir 50.0 rayTime shadowHint else shadowHint
+      let inShadow := if ndotl > 0.0 then occPrim != missPrim else true
+      let nextHint := if ndotl > 0.0 && occPrim != missPrim then occPrim else shadowHint
       let rays : UInt64 := if ndotl > 0.0 then 2 else 1
       let directMul := if inShadow then 0.0 else ndotl * 1.15
       let hemi := 0.24 + 0.18 * (0.5 * (shadeN.y + 1.0))
       let k := hemi + directMul
-      ⟨alb.x * k + emit.x, alb.y * k + emit.y, alb.z * k + emit.z, rays⟩
+      ⟨alb.x * k + emit.x, alb.y * k + emit.y, alb.z * k + emit.z, rays, nextHint⟩
 
 end TheMeanLeanRayTracingMachine

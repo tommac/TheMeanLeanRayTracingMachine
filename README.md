@@ -9,6 +9,10 @@ A 100% pure **Lean 4** (`v4.37.1`) physically-based ray tracing and Monte Carlo 
 
 ![Showcase Render — Smooth 24K Gold (2,3) Trefoil Torus Knot, Airy Thin-Film Iridescent Sphere, Cauchy-Dispersive Crystals, and Hollow Beer-Lambert Ruby Glass](renders/showcase.png)
 
+| Pure-Lean Animated `GIF89a` Turntable (`--gif`) | Kinetic Instancing, Motion Blur & 2D-CDF HDRI (`motion`) |
+| :---: | :---: |
+| ![Animated Crystal Turntable](renders/turntable.gif) | ![Kinetic Motion Blur & Instancing](renders/motion.png) |
+
 | Crystal Cathedral (Cauchy Dispersion + Thin-Film) | Cornell Box (Global Illumination + Caustics) |
 | :---: | :---: |
 | ![Crystal Cathedral](renders/crystal.png) | ![Cornell Box](renders/cornell.png) |
@@ -43,27 +47,39 @@ Measured on Peter Shirley's classic *Ray Tracing in One Weekend* 485-sphere cove
    - **Airy Thin-Film Optical Interference** (wavelength-dependent $2 n_{\text{film}} d \cos\theta_t$ phase interference for iridescent soap-bubble and dichroic oxide surfaces).
    - **Trowbridge-Reitz GGX Microfacet Conductors**, **Beer–Lambert Volumetric Absorption**, **Clearcoat Ceramics**, and **5-Octave 3D FBM Carrara Marble**.
    - **G-Buffer-Guided À-Trous Wavelet Denoiser** & **ACES Filmic Tone Mapping** (`PostProcess.lean`).
-5. **100% Pure-Lean Output & Real-Time Live Terminal Cinema (`ImageIO.lean`, `Main.lean`)**:
-   - RFC 2083 `.png` encoder (IEEE 802.3 CRC-32, RFC 1950 zlib, RFC 1951 DEFLATE, Adler-32), binary `.ppm` (`P6`), and **real-time `--live` orbiting 24-bit ANSI TrueColor terminal ray tracing** with zero FFI.
-6. **Machine-Checked Lean 4 Kernel Proofs (`Proofs.lean`, Zero `sorry`)**:
-   - Specular reflection norm preservation: $\|\mathbf{d} - 2(\mathbf{d}\cdot\mathbf{n})\mathbf{n}\|^2 = \|\mathbf{d}\|^2$ for unit $\|\mathbf{n}\|^2 = 1$, plus cross-product ONB orthogonality $(\mathbf{a}\times\mathbf{b})\cdot\mathbf{a} = 0$.
-   - Inductive BVH tree traversal completeness: AABB slab pruning never misses an enclosed hit at any hierarchy depth (`bvh_traversal_never_misses_enclosed_primitive`).
-   - Schlick Fresnel energy conservation ($0 \le F(\theta) \le 1$, $F + T = 1$), Veach MIS Power Heuristic partition of unity ($w_{\text{light}} + w_{\text{bsdf}} = 1$), and Hero-Wavelength dispersion unbiasedness.
-   - 6-register `RegStack24` LIFO bit-shift correctness across 64-bit register boundaries, primitive/leaf bit-packing bijections, and RFC 1950/1951 PNG/zlib invariants.
+5. **Real-World 3D Asset Pipeline & Interactive Modes (`ObjLoader.lean`, `EnvMap.lean`, `GifIO.lean`, `Interactive.lean`)**:
+   - **Pure-Lean Wavefront `.obj` + `.mtl` Mesh Loader & Exporter** with automatic area-weighted smooth vertex normal reconstruction and affine `Transform3D` instancing (`--obj assets/crystal_sculpture.obj`).
+   - **Pure-Lean Radiance `.hdr` (RGBE Adaptive RLE) Environment Map Codec** with $O(\log W + \log H)$ **2D Marginal/Conditional CDF Veach MIS Importance Sampling** (`--hdr`).
+   - **Swept-AABB Physical Shutter Motion Blur** (`t ∈ [0, 1]` continuous trajectory enclosure) & multi-instance colonnade scenes (`--scene motion`, 27,087 primitives).
+   - **Interactive Real-Time WASD Flythrough + Progressive MIS Path-Tracing Viewer (`--interactive`)**: 300–450+ FPS while flying (`WASD`/`QE`/`IJKL`), automatically switching to progressive Monte Carlo MIS accumulation (`2 -> 4 -> 8 -> ... SPP`) when stationary.
+   - **Pure-Lean Multi-Frame Animated `GIF89a` LZW Encoder** (`6×7×6` perceptual palette + `4×4` Bayer dithering + variable-width 9..12-bit LZW, `--gif renders/turntable.gif`), alongside RFC 2083 `.png`, `.ppm`, and 430+ FPS `--live` 24-bit ANSI TrueColor terminal output.
+6. **Hardware FMA Slab Math & Shadow-Occluder Ray Caching (`BVH.lean`, `Integrator.lean`)**:
+   - Fused Multiply-Add (`minX * invDx + negOxInvDx`) 12-float Dual-AABB tests paired with per-scanline last-hit shadow-occluder caching (`bvhAnyHitCached`, jumping `showcase` 720p throughput from `44.05` to **`57.63 Mrays/sec`**).
+7. **Machine-Checked Lean 4 Kernel Proofs (`Proofs.lean`, Zero `sorry`)**:
+   - **Full 24-Depth `RegStack24` Capacity Proof (`regStack_full_24_depth_lifo`)**: Bit-blasted (`bv_decide`) across all 384 bits of `s0..s5` (`6 × UInt64`).
+   - **Specular Reflection & Snell Refraction Unit-Norm Preservation + Total Internal Reflection**: `reflect_preserves_norm_sq`, `snell_refract_preserves_norm_sq`, `snell_total_internal_reflection_condition`, and cross-product ONB orthogonality.
+   - **Inductive BVH Completeness, Continuous Motion-Blur Swept-AABB Enclosure & Runtime Stride Safety**: `bvh_traversal_never_misses_enclosed_primitive`, `swept_motion_aabb_encloses_trajectory`, and `runtime_bvh_dual_aabb_layout_sound`.
+   - **Optical Energy Conservation & Stream Specs**: Schlick Fresnel bounds ($0 \le F(\theta) \le 1$, $F + T = 1$), Veach MIS Power Heuristic partition of unity ($w_{\text{light}} + w_{\text{bsdf}} = 1$), Hero-Wavelength dispersion unbiasedness, and RFC 1950/1951 PNG/zlib invariants.
 
 ## Quick Start
 
 ```bash
-# Build native executable and run the flagship demo (self-tests + RTIOW comparison + 5 PNGs + TrueColor preview)
+# Build native executable and run the flagship demo
 lake build
 ./.lake/build/bin/mean-lean-rt
+
+# Launch interactive WASD flythrough + live progressive MIS path-tracing viewer!
+./.lake/build/bin/mean-lean-rt --interactive --scene showcase
 
 # Stream REAL-TIME orbiting 24-bit TrueColor ray tracing directly in your terminal (zero FFI!)
 ./.lake/build/bin/mean-lean-rt --live 36 --scene showcase
 
-# Run full hardware throughput, multi-core scaling & RTIOW head-to-head benchmark suite
-./.lake/build/bin/mean-lean-rt --bench
+# Export a looping animated GIF89a turntable in 100% pure Lean 4
+./.lake/build/bin/mean-lean-rt --scene crystal --frames 12 --gif renders/turntable.gif
 
-# Render any of the 5 built-in scenes (`showcase`, `cornell`, `crystal`, `galaxy`, `rtiow`)
-./.lake/build/bin/mean-lean-rt --scene crystal --width 1280 --height 720 --spp 64 --out renders/crystal_720p.png
+# Load and render any Wavefront .obj (+ .mtl) 3D model
+./.lake/build/bin/mean-lean-rt --obj assets/crystal_sculpture.obj --out renders/sculpture.png
+
+# Run extended self-test & hardware throughput benchmark suite (6 scenes up to 27,087 prims)
+./.lake/build/bin/mean-lean-rt --bench
 ```
