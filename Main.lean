@@ -124,6 +124,7 @@ private partial def parseArgs (args : List String) (opts : CliOpts) : CliOpts :=
   | [] => opts
   | "--help" :: _ | "-h" :: _ => { opts with showHelp := true }
   | "--demo" :: rest          => parseArgs rest { opts with mode := "demo" }
+  | "--self-test" :: rest     => parseArgs rest { opts with mode := "selftest" }
   | "--bench" :: rest         => parseArgs rest { opts with mode := "bench" }
   | "--fast" :: rest          => parseArgs rest { opts with fast := true, mode := if opts.mode == "demo" then "single" else opts.mode }
   | "--no-denoise" :: rest    => parseArgs rest { opts with denoise := false }
@@ -149,6 +150,7 @@ private def printHelp : IO Unit := do
   IO.println ""
   IO.println "Modes:"
   IO.println "  --demo                 Run self-tests, RTIOW head-to-head comparison, 5 HD renders & terminal preview"
+  IO.println "  --self-test            Run fast CRC-32, Adler-32, PNG, and 512-ray BVH exactness verification"
   IO.println "  --bench                Run full hardware ray throughput, multi-core scaling & RTIOW head-to-head suite"
   IO.println "  --live [frames]        Stream real-time orbiting 24-bit TrueColor ray tracing directly in terminal!"
   IO.println "  --animate <frames>     Render camera-orbit turntable PNG animation sequence to renders/anim/"
@@ -377,6 +379,15 @@ def main (args : List String) : IO Unit := do
   let opts := parseArgs args {}
   if opts.showHelp then
     printHelp
+  else if opts.mode == "selftest" then
+    IO.println "Running The Mean Lean Ray Tracing Machine Self-Test Suite..."
+    runEngineSelfTests
+    -- Smoke-test PNG encoder header magic (`\x89PNG\r\n\x1a\n`)
+    let pngSmoke := encodePNG 4 4 (ByteArray.mk (Array.replicate 48 128))
+    if pngSmoke.size < 60 || bget pngSmoke 0 != 137 || bget pngSmoke 1 != 80 || bget pngSmoke 2 != 78 || bget pngSmoke 3 != 71 then
+      throw <| IO.userError "PNG encoder magic header check failed!"
+    IO.println "  [OK] Pure-Lean RFC 2083 PNG encoder smoke test passed"
+    IO.println "All self-tests passed!"
   else if opts.mode == "bench" then
     runBenchmarkSuite
   else if opts.mode == "live" then

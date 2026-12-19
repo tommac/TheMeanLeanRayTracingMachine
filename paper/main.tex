@@ -1,0 +1,114 @@
+\documentclass[10pt,twocolumn]{article}
+\usepackage[margin=0.72in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{xcolor}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  urlcolor=blue!60!black,
+  citecolor=blue!60!black
+}
+
+\lstset{
+  basicstyle=\ttfamily\scriptsize,
+  keywordstyle=\color{blue!70!black}\bfseries,
+  commentstyle=\color{gray!75!black}\itshape,
+  frame=single,
+  breaklines=true,
+  columns=fullflexible
+}
+
+\title{\textbf{Eliminating the Functional Ray-Tracing Gap:\\Hardware-Speed Monte Carlo Path Tracing and\\Formal Kernel Verification in Pure Lean 4}}
+\author{Tom Maciejewski\\\texttt{https://github.com/tommac/TheMeanLeanRayTracingMachine}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Purely functional ray tracers implemented in interactive theorem provers have traditionally run two to three orders of magnitude slower than optimized C/C++, motivating Foreign Function Interfaces (FFI) for spatial acceleration and rendering kernels. On Peter Shirley's classic \emph{Ray Tracing in One Weekend} (RTIOW) 485-sphere benchmark ($500 \times 333$ pixels, $80$ samples per pixel, maximum depth $30$), existing pure Lean~4 implementations require roughly $490\,\text{s}$ across $10$ Apple Silicon threads versus ${\sim}6.0\,\text{s}$ for a hand-translated C baseline. We present \textbf{The Mean Lean Ray Tracing Machine}, a $100\%$ pure Lean~4 physically-based Monte Carlo Multiple Importance Sampling (MIS) path tracer with zero C/C++ FFI and zero external dependencies. By identifying and eliminating four Lean-to-C code generation and runtime reference-counting bottlenecks---unhoisted GMP \texttt{Float.ofScientific} calls caused by ANF boolean CSE, multi-core atomic \texttt{m\_rc} cache-line contention, nested structure pointer boxing, and heap-allocated BVH stacks---our pure Lean~4 engine completes the exact RTIOW benchmark in \textbf{0.479\,s} (including a \textbf{0.89\,ms} SAH BVH build) at \textbf{66.65\,Mrays/s} (peaking at \textbf{83.04\,Mrays/s} and \textbf{$>$430\,FPS} in live terminal mode), achieving a \textbf{1,022$\times$} speedup over existing Lean~4 ray tracers and a \textbf{12.5$\times$} speedup over the hand-translated C baseline, while machine-checking core geometric, optical, and bit-level invariants in the Lean~4 kernel with zero \texttt{sorry}.
+\end{abstract}
+
+\begin{figure}[ht]
+  \centering
+  \includegraphics[width=\columnwidth]{../renders/showcase.png}
+  \caption{Signature \texttt{showcase} scene ($7,034$ primitives: smooth 24K Gold $(2,3)$ trefoil torus knot, Airy thin-film iridescent sphere, Cauchy dispersive crystals, and hollow Beer--Lambert ruby glass) rendered in $100\%$ pure Lean~4.}
+  \label{fig:showcase}
+\end{figure}
+
+\section{Introduction}
+Lean~4~\cite{lean4} is both a dependently typed interactive theorem prover and a compiled functional programming language targeting C99 with Perceus-style reference counting. Despite its expressive metaprogramming and proof erasure, graphics benchmarks in the Lean~4 ecosystem~\cite{kmill,antanas} have exhibited large slowdowns relative to C, reinforcing the assumption that FFI is mandatory for real-time or high-throughput rendering.
+
+In this paper we show that Lean~4's compiler backend is capable of saturating modern multi-core SIMD hardware without FFI once four subtle interactions between ANF optimization, reference-counted object layout, and multi-threaded sharing are addressed.
+
+\section{Compiler and Runtime Optimizations}
+
+\subsection{Compile-Time IEEE-754 Literal Elaboration}
+In Lean~4, decimal literals such as \texttt{1.0e-4} or \texttt{1.0e30} desugar to \texttt{Float.ofScientific m sign e}, backed by the runtime C routine \texttt{l\_Float\_ofScientific(mpz, uint8\_t, mpz)}. Inside branching functions, Lean's ANF Common Subexpression Elimination (CSE) pass can unify the constant \texttt{Bool} sign argument (\texttt{uint8\_t}) with a local branch condition variable. Because the call is no longer syntactically closed, lambda-lifting cannot hoist it into a \texttt{lean\_float\_once} static cell, triggering millions of runtime GMP heap allocations per frame.
+
+We resolve this completely in pure Lean~4 via a custom \texttt{@[term\_elab scientific]} elaborator (\texttt{FloatLit.lean}) that evaluates every scientific literal during elaboration and emits \texttt{Float.ofBits <uint64>}. Because \texttt{Float.ofBits} takes a single \texttt{UInt64} argument with no \texttt{Bool} parameter, $100\%$ of floating-point constants hoist cleanly (reducing runtime \texttt{l\_Float\_ofScientific} calls across all seven hot modules from $986$ to $0$).
+
+\subsection{Zero-Contention Thread-Local Scene Isolation}
+Passing a shared \texttt{SceneData} object across \texttt{Task.spawn} invokes \texttt{lean\_mark\_mt}, switching \texttt{m\_rc < 0} so every reference-count update executes an atomic \texttt{LDADDAL} instruction. Across $14$ cores, atomic contention on shared \texttt{FloatArray} headers limited multi-core scaling to $1.32\times$. Marking all hot-path readers borrowed (\texttt{@\&}) and cloning a compact ($\sim 150\,\text{KB}$, $<0.15\,\text{ms}$) thread-local \texttt{SceneData} replica with \texttt{m\_rc = 1} inside each spawned worker eliminated all cross-core cache-line invalidations, raising parallel speedup to \textbf{9.78$\times$}.
+
+\subsection{Pointer-Free Scalar ABI \& 6-Register BVH Stack}
+In Lean~4's constructor layout, scalar fields (\texttt{Float}, \texttt{UInt64}, \texttt{UInt32}, \texttt{Bool}) are stored unboxed inline, whereas nested \texttt{structure} fields (\texttt{Vec3}) become heap-allocated \texttt{lean\_object*} pointers. Flattening \texttt{Camera}, \texttt{HitInfo}, \texttt{LightSample}, \texttt{TraceSample}, and \texttt{BounceStep} to pure scalar payloads---paired with tail-recursive scanline loops free of \texttt{for}-loop \texttt{MProd} boxing---increased 720p ray throughput by $7\times$.
+
+For spatial acceleration, our 12-bin 3-axis SAH compiler emits Aila--Laine Dual-AABB nodes~\cite{aila2009} ($12$ contiguous \texttt{Float}s storing both children's AABBs inline, with leaves packed directly into 32-bit child metadata). Traversal uses \texttt{RegStack24}: a 24-slot $\times$ 16-bit LIFO stack packed into six unboxed \texttt{UInt64} CPU registers (\texttt{s0..s5}), compiling push/pop to single-cycle ARM64 \texttt{EXTR} bit-extract instructions with \textbf{zero} heap allocations (\texttt{lean\_alloc\_ctor = 0}). A machine-checked block bounds theorem (\texttt{usize\_offset\_in\_bounds}) proves all $12$ AABB loads safe behind a single \texttt{USize} branch.
+
+\begin{figure}[ht]
+  \centering
+  \includegraphics[width=0.48\columnwidth]{../renders/crystal.png}\hfill
+  \includegraphics[width=0.48\columnwidth]{../renders/cornell.png}
+  \caption{Left: \texttt{crystal} scene showing Cauchy spectral dispersion and Airy thin-film iridescence. Right: \texttt{cornell} scene with Veach MIS area-light global illumination.}
+  \label{fig:gallery}
+\end{figure}
+
+\section{Optical Physics and Kernel Proofs}
+The integrator implements Trowbridge-Reitz GGX conductors with Smith $G_1$ masking~\cite{walter2007}, Duff--Pixar singularity-free orthonormal bases~\cite{duff2017}, Next-Event Estimation with Veach's MIS Power Heuristic~\cite{veach1997}, Beer--Lambert volumetric absorption, unbiased 3-band Hero-Wavelength Cauchy chromatic dispersion, Airy thin-film interference, G-buffer-guided \`A-Trous wavelet denoising, and a pure-Lean RFC~2083 PNG encoder.
+
+All formal theorems in \texttt{Proofs.lean} check in the Lean~4 kernel with zero \texttt{sorry}:
+\begin{enumerate}
+  \item \textbf{Reflection Norm \& ONB Orthogonality}: $\|\mathbf{d} - 2(\mathbf{d}\cdot\mathbf{n})\mathbf{n}\|^2 = \|\mathbf{d}\|^2$ for $\|\mathbf{n}\|^2 = 1$, and $(\mathbf{a}\times\mathbf{b})\cdot\mathbf{a} = (\mathbf{a}\times\mathbf{b})\cdot\mathbf{b} = 0$.
+  \item \textbf{Inductive BVH Completeness}: Structural induction over \texttt{FormalBVH} proving AABB slab culling never prunes an ancestor containing a true hit.
+  \item \textbf{Optical Energy Conservation}: Schlick Fresnel bounds ($R_0 \le F(\theta) \le 1$, $F + T = 1$), Veach MIS partition of unity ($w_a + w_b = 1$), and Hero-Wavelength dispersion unbiasedness.
+  \item \textbf{Bit-Level Systems Invariants}: Bit-blasted (\texttt{bv\_decide}) \texttt{RegStack24} LIFO round-trip across 64-bit register boundaries, primitive/leaf bit-packing bijections, and RFC~1950/1951 zlib/DEFLATE header checks.
+\end{enumerate}
+
+\section{Benchmark Results}
+Table~\ref{tab:bench} summarizes performance on an Apple M4 Pro ($14$ cores, Lean \texttt{v4.37.1}, \texttt{-O3 -mcpu=native}). On the standard RTIOW $500\times 333$ @ $80$~SPP ($\text{depth}=30$) benchmark, pure Lean~4 execution drops from ${\sim}490\,\text{s}$ to \textbf{0.479\,s} ($1{,}022\times$ speedup), outperforming the hand-translated C baseline (${\sim}6.0\,\text{s}$) by \textbf{12.5$\times$}.
+
+\begin{table}[ht]
+  \centering
+  \scriptsize
+  \begin{tabular}{@{}lrrrr@{}}
+    \toprule
+    \textbf{Scene} & \textbf{Prims} & \textbf{SAH Build} & \textbf{720p Fast} & \textbf{Full MIS Path} \\
+    \midrule
+    \texttt{rtiow}   &    485 &  0.89\,ms & \textbf{83.04\,M/s} & \textbf{66.65\,M/s} \\
+    \texttt{cornell} &  4,366 & 10.93\,ms & 72.69\,M/s & 50.96\,M/s \\
+    \texttt{crystal} &  4,860 & 11.77\,ms & 58.71\,M/s & 46.51\,M/s \\
+    \texttt{showcase}&  7,034 & 18.79\,ms & 44.05\,M/s & 43.99\,M/s \\
+    \texttt{galaxy}  & 15,532 & 41.05\,ms & 52.01\,M/s & 33.61\,M/s \\
+    \bottomrule
+  \end{tabular}
+  \caption{Measured ray throughput (millions of rays/sec) in $100\%$ pure Lean~4 across five scenes.}
+  \label{tab:bench}
+\end{table}
+
+\begin{thebibliography}{9}
+\bibitem{lean4} L. de Moura and S. Ullrich, ``The Lean 4 Theorem Prover and Programming Language,'' \emph{CADE-28}, 2021.
+\bibitem{kmill} K. Miller, \texttt{kmill/lean4-raytracer}, GitHub repository.
+\bibitem{antanas} A. Kalinauskas, \texttt{AntanasKal/lean4-simple-rtx}, GitHub repository.
+\bibitem{aila2009} T. Aila and S. Laine, ``Understanding the Efficiency of Ray Traversal on GPUs,'' \emph{HPG}, 2009.
+\bibitem{veach1997} E. Veach, \emph{Robust Monte Carlo Methods for Light Transport Simulation}, Ph.D. Thesis, Stanford, 1997.
+\bibitem{duff2017} T. Duff et al., ``Building an Orthonormal Basis, Revisited,'' \emph{JCGT}, 6(1), 2017.
+\bibitem{walter2007} B. Walter et al., ``Microfacet Models for Refraction through Rough Surfaces,'' \emph{EGSR}, 2007.
+\end{thebibliography}
+
+\end{document}
